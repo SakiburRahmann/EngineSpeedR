@@ -162,15 +162,18 @@ fn sample_shadow(shadow_pos: vec4<f32>, n_dot_l: f32, _frag_xy: vec2<f32>) -> f3
     if (globals.light_dir.w < 0.5) {
         return textureSampleCompareLevel(shadow_map, shadow_sampler, uv, depth);
     }
-    let texel = globals.sky_horizon.w * 1.35;
+    // 9-tap tent-weighted PCF (1-2-1 / 2-4-2 / 1-2-1) for soft smooth shadow penumbras at zero extra cost
+    let texel = globals.sky_horizon.w * 1.45;
     var sum = 0.0;
     for (var x = -1; x <= 1; x++) {
+        let wx = select(1.0, 2.0, x == 0);
         for (var y = -1; y <= 1; y++) {
+            let wy = select(1.0, 2.0, y == 0);
             let offset = vec2<f32>(f32(x), f32(y)) * texel;
-            sum += textureSampleCompareLevel(shadow_map, shadow_sampler, uv + offset, depth);
+            sum += textureSampleCompareLevel(shadow_map, shadow_sampler, uv + offset, depth) * (wx * wy);
         }
     }
-    return sum / 9.0;
+    return sum / 16.0;
 }
 
 fn eval_sky(dir: vec3<f32>) -> vec3<f32> {
@@ -233,7 +236,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let dndx = dpdx(n_geom);
     let dndy = dpdy(n_geom);
     let n_var = max(dot(dndx, dndx), dot(dndy, dndy));
-    roughness = clamp(sqrt(roughness * roughness + min(n_var * 0.45, 0.18)), 0.04, 1.0);
+    roughness = clamp(sqrt(roughness * roughness + min(n_var * 0.55, 0.20)), 0.055, 1.0);
 
     let v = normalize(globals.camera_pos.xyz - in.world_pos);
     let l = normalize(globals.light_dir.xyz);

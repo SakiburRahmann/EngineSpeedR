@@ -346,7 +346,7 @@ impl ApplicationHandler for LiveApp {
                     if now - self.fps_timer >= Duration::from_millis(500) {
                         let fps = self.fps_frames as f32 / (now - self.fps_timer).as_secs_f32();
                         gpu.window.set_title(&format!(
-                            "{} | {:.0} FPS | {} draws ({} culled) | {} tris | {} lights | {} ptcl | Q:{} | F5/R Reload | M Mute",
+                            "{} | {:.0} FPS | {} draws ({} culled) | {} tris | {} lights | {} ptcl | AA:{} | Q:{} | F5/R Reload | M Mute",
                             self.title_base,
                             fps,
                             stats.draws,
@@ -354,6 +354,7 @@ impl ApplicationHandler for LiveApp {
                             stats.triangles,
                             stats.point_lights,
                             stats.particles,
+                            stats.aa_mode,
                             self.quality.label(),
                         ));
                         self.fps_frames = 0;

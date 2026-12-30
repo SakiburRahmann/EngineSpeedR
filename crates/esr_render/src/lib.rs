@@ -24,6 +24,7 @@ pub struct RenderStats {
     pub point_lights: usize,
     pub particles: usize,
     pub bloom_enabled: bool,
+    pub aa_mode: String,
 }
 
 #[repr(C)]
@@ -213,6 +214,8 @@ pub struct Renderer {
     bloom_a_view: wgpu::TextureView,
     bloom_b_tex: wgpu::Texture,
     bloom_b_view: wgpu::TextureView,
+    aa_tex: wgpu::Texture,
+    aa_view: wgpu::TextureView,
     linear_sampler: wgpu::Sampler,
     post_bgl: wgpu::BindGroupLayout,
     post_bright_buf: wgpu::Buffer,
@@ -223,6 +226,7 @@ pub struct Renderer {
     post_blur_h_bg: wgpu::BindGroup,
     post_blur_v_bg: wgpu::BindGroup,
     post_comp_bg: wgpu::BindGroup,
+    post_fxaa_bg: wgpu::BindGroup,
 
     shadow_pipeline: wgpu::RenderPipeline,
     main_pipeline: wgpu::RenderPipeline,
@@ -231,6 +235,8 @@ pub struct Renderer {
     bright_pipeline: wgpu::RenderPipeline,
     blur_pipeline: wgpu::RenderPipeline,
     composite_pipeline: wgpu::RenderPipeline,
+    tonemap_luma_pipeline: wgpu::RenderPipeline,
+    fxaa_pipeline: wgpu::RenderPipeline,
     hud_pipeline: wgpu::RenderPipeline,
 
     box_mesh: GpuMesh,
@@ -250,6 +256,7 @@ pub struct Renderer {
 }
 
 const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+const AA_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
 impl Renderer {
     pub fn new(
@@ -614,6 +621,8 @@ impl Renderer {
         let bright_pipeline = make_post_pipeline(device, &post_layout, &post_shader, "fs_bright", HDR_FORMAT);
         let blur_pipeline = make_post_pipeline(device, &post_layout, &post_shader, "fs_blur", HDR_FORMAT);
         let composite_pipeline = make_post_pipeline(device, &post_layout, &post_shader, "fs_composite", color_format);
+        let tonemap_luma_pipeline = make_post_pipeline(device, &post_layout, &post_shader, "fs_tonemap_luma", AA_FORMAT);
+        let fxaa_pipeline = make_post_pipeline(device, &post_layout, &post_shader, "fs_fxaa", color_format);
 
         let hud_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("esr_hud_pipeline"),
@@ -662,6 +671,7 @@ impl Renderer {
         let bh = (height / 2).max(1);
         let (bloom_a_tex, bloom_a_view) = create_hdr_tex(device, "esr_bloom_a", bw, bh);
         let (bloom_b_tex, bloom_b_view) = create_hdr_tex(device, "esr_bloom_b", bw, bh);
+        let (aa_tex, aa_view) = create_aa_tex(device, width, height);
 
         let make_post_buf = |label| {
             device.create_buffer(&wgpu::BufferDescriptor {
@@ -680,6 +690,7 @@ impl Renderer {
         let post_blur_h_bg = make_post_bg(device, &post_bgl, &post_blur_h_buf, &bloom_a_view, &hdr_view, &linear_sampler);
         let post_blur_v_bg = make_post_bg(device, &post_bgl, &post_blur_v_buf, &bloom_b_view, &hdr_view, &linear_sampler);
         let post_comp_bg = make_post_bg(device, &post_bgl, &post_comp_buf, &hdr_view, &bloom_a_view, &linear_sampler);
+        let post_fxaa_bg = make_post_bg(device, &post_bgl, &post_comp_buf, &aa_view, &bloom_a_view, &linear_sampler);
 
         let quad = [
             ParticleCorner { corner: [-1.0, -1.0] },
@@ -734,6 +745,8 @@ impl Renderer {
             bloom_a_view,
             bloom_b_tex,
             bloom_b_view,
+            aa_tex,
+            aa_view,
             linear_sampler,
             post_bgl,
             post_bright_buf,
@@ -744,6 +757,7 @@ impl Renderer {
             post_blur_h_bg,
             post_blur_v_bg,
             post_comp_bg,
+            post_fxaa_bg,
             shadow_pipeline,
             main_pipeline,
             sky_pipeline,
@@ -751,10 +765,12 @@ impl Renderer {
             bright_pipeline,
             blur_pipeline,
             composite_pipeline,
+            tonemap_luma_pipeline,
+            fxaa_pipeline,
             hud_pipeline,
             box_mesh: GpuMesh::upload(device, &build_unit_box()),
-            sphere_mesh: GpuMesh::upload(device, &build_unit_sphere(24, 36)),
-            cylinder_mesh: GpuMesh::upload(device, &build_unit_cylinder(36)),
+            sphere_mesh: GpuMesh::upload(device, &build_unit_sphere(28, 44)),
+            cylinder_mesh: GpuMesh::upload(device, &build_unit_cylinder(44)),
             plane_mesh: GpuMesh::upload(device, &build_unit_plane()),
             gltf_cache: HashMap::new(),
             particle_quad_vb,
@@ -786,11 +802,15 @@ impl Renderer {
         let (bt, bv) = create_hdr_tex(device, "esr_bloom_b", bw, bh);
         self.bloom_b_tex = bt;
         self.bloom_b_view = bv;
+        let (atx, avx) = create_aa_tex(device, width, height);
+        self.aa_tex = atx;
+        self.aa_view = avx;
 
         self.post_bright_bg = make_post_bg(device, &self.post_bgl, &self.post_bright_buf, &self.hdr_view, &self.bloom_b_view, &self.linear_sampler);
         self.post_blur_h_bg = make_post_bg(device, &self.post_bgl, &self.post_blur_h_buf, &self.bloom_a_view, &self.hdr_view, &self.linear_sampler);
         self.post_blur_v_bg = make_post_bg(device, &self.post_bgl, &self.post_blur_v_buf, &self.bloom_b_view, &self.hdr_view, &self.linear_sampler);
         self.post_comp_bg = make_post_bg(device, &self.post_bgl, &self.post_comp_buf, &self.hdr_view, &self.bloom_a_view, &self.linear_sampler);
+        self.post_fxaa_bg = make_post_bg(device, &self.post_bgl, &self.post_comp_buf, &self.aa_view, &self.bloom_a_view, &self.linear_sampler);
     }
 
     pub fn set_quality(&mut self, device: &wgpu::Device, quality: QualityPreset) {
@@ -1100,7 +1120,12 @@ impl Renderer {
             run_post_pass(&mut enc, "esr_bloom_blur_v", &self.bloom_a_view, &self.blur_pipeline, &self.post_blur_v_bg);
         }
 
-        // 4. Composite ACES Tonemap + Bloom + Crisp HUD Overlay
+        // 4. ACES Tonemap + Bloom + FXAA 3.11 (Medium/High) + Crisp HUD Overlay
+        let fxaa_enabled = self.quality.fxaa_enabled();
+        if fxaa_enabled {
+            run_post_pass(&mut enc, "esr_tonemap_luma", &self.aa_view, &self.tonemap_luma_pipeline, &self.post_comp_bg);
+        }
+
         let hud_verts = build_hud_vertices(&world.hud, self.width as f32, self.height as f32);
         let hud_count = hud_verts.len().min(self.hud_cap);
         if hud_count > 0 {
@@ -1119,8 +1144,13 @@ impl Renderer {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
-            rp.set_pipeline(&self.composite_pipeline);
-            rp.set_bind_group(0, &self.post_comp_bg, &[]);
+            if fxaa_enabled {
+                rp.set_pipeline(&self.fxaa_pipeline);
+                rp.set_bind_group(0, &self.post_fxaa_bg, &[]);
+            } else {
+                rp.set_pipeline(&self.composite_pipeline);
+                rp.set_bind_group(0, &self.post_comp_bg, &[]);
+            }
             rp.draw(0..3, 0..1);
 
             if hud_count > 0 {
@@ -1138,6 +1168,7 @@ impl Renderer {
             point_lights: pl_count,
             particles: particle_count,
             bloom_enabled,
+            aa_mode: if fxaa_enabled { "fxaa".to_string() } else { "none".to_string() },
         }
     }
 }
@@ -1299,6 +1330,21 @@ fn create_hdr_tex(device: &wgpu::Device, label: &str, width: u32, height: u32) -
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: HDR_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+    (tex, view)
+}
+
+fn create_aa_tex(device: &wgpu::Device, width: u32, height: u32) -> (wgpu::Texture, wgpu::TextureView) {
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("esr_aa_luma"),
+        size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: AA_FORMAT,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
     });

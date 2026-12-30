@@ -71,7 +71,7 @@ fn dispatch(
             "scene_path": scene_path.display().to_string(),
             "features": [
                 "bevy_ecs", "rapier3d_deterministic", "wgpu_pbr", "pcf_shadows",
-                "dynamic_point_lights_16", "hdr_bloom", "particles", "gltf_mesh_loader",
+                "dynamic_point_lights_16", "hdr_bloom", "fxaa_311_aa", "particles", "gltf_mesh_loader",
                 "hud_overlay", "rhai_hot_reload_scripting", "procedural_audio",
                 "frustum_culling", "headless_playtest", "headless_screenshot"
             ],

@@ -40,6 +40,10 @@ impl QualityPreset {
         !matches!(self, Self::Low)
     }
 
+    pub fn fxaa_enabled(self) -> bool {
+        !matches!(self, Self::Low)
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Low => "low",
