@@ -19,18 +19,18 @@ follow_offset = [0.0, 6.2, 12.2]
 direction = [0.62, -0.56, -0.52]
 color = [1.0, 0.92, 0.80]
 intensity = 3.2
-ambient_sky = [0.22, 0.36, 0.72]
-ambient_ground = [0.10, 0.09, 0.12]
-ambient_intensity = 0.32
+ambient_sky = [0.34, 0.48, 0.85]
+ambient_ground = [0.18, 0.16, 0.22]
+ambient_intensity = 0.48
 
 [environment]
 sky_zenith = [0.06, 0.13, 0.34]
 sky_horizon = [0.24, 0.35, 0.56]
 fog_color = [0.18, 0.27, 0.46]
-fog_density = 0.010
+fog_density = 0.013
 exposure = 1.15
-bloom_strength = 0.34
-bloom_threshold = 1.05
+bloom_strength = 0.42
+bloom_threshold = 0.92
 quality = "medium"
 
 # --- Arena Floor & Raised Center Dais ---
@@ -39,7 +39,7 @@ name = "ground"
 tags = ["static", "arena"]
 position = [0.0, -0.25, 0.0]
 mesh = { shape = "box", size = [46.0, 0.5, 46.0] }
-material = { color = [0.14, 0.17, 0.22], checker = true, checker_scale = 0.5, checker_color = [0.22, 0.27, 0.35], roughness = 0.52, metallic = 0.25 }
+material = { color = [0.22, 0.25, 0.32], checker = true, checker_scale = 0.5, checker_color = [0.34, 0.38, 0.46], roughness = 0.46, metallic = 0.25 }
 physics = { body = "static", friction = 0.82, restitution = 0.15 }
 
 [[entity]]
@@ -57,7 +57,7 @@ position = [0.0, 2.8, 0.0]
 rotation_deg = [25.0, 45.0, 15.0]
 mesh = { shape = "box", size = [1.35, 1.35, 1.35] }
 material = { color = [0.12, 0.85, 1.0], emissive = [0.10, 0.78, 1.0], emissive_strength = 3.6, roughness = 0.12, metallic = 0.7 }
-point_light = { color = [0.14, 0.82, 1.0], intensity = 16.0, range = 18.0 }
+point_light = { color = [0.14, 0.82, 1.0], intensity = 22.0, range = 20.0 }
 spin = { axis = [0.25, 1.0, 0.18], speed_deg = 48.0 }
 bob = { amplitude = 0.32, frequency = 0.55, base_y = 2.8 }
 
@@ -68,7 +68,7 @@ tags = ["player"]
 position = [0.0, 1.15, 7.2]
 mesh = { shape = "sphere", radius = 0.72 }
 material = { color = [0.92, 0.96, 1.0], emissive = [0.12, 0.65, 1.0], emissive_strength = 1.4, roughness = 0.14, metallic = 0.88 }
-point_light = { color = [0.25, 0.78, 1.0], intensity = 9.0, range = 11.0 }
+point_light = { color = [0.25, 0.78, 1.0], intensity = 15.0, range = 13.0 }
 physics = { body = "dynamic", mass = 1.5, restitution = 0.15, friction = 0.75, linear_damping = 0.6, lock_rotation = true }
 
 # --- 5 Collectible Glowing Energy Orbs with Dynamic Point Lights ---
@@ -78,7 +78,7 @@ tags = ["orb", "pickup"]
 position = [0.0, 1.25, 5.35]
 mesh = { shape = "sphere", radius = 0.44 }
 material = { color = [1.0, 0.82, 0.18], emissive = [1.0, 0.74, 0.12], emissive_strength = 3.8, roughness = 0.1, metallic = 0.4 }
-point_light = { color = [1.0, 0.75, 0.18], intensity = 10.0, range = 9.5 }
+point_light = { color = [1.0, 0.75, 0.18], intensity = 14.0, range = 11.5 }
 bob = { amplitude = 0.25, frequency = 0.9, base_y = 1.25 }
 
 [[entity]]
@@ -87,7 +87,7 @@ tags = ["orb", "pickup"]
 position = [-5.8, 1.3, 1.5]
 mesh = { shape = "sphere", radius = 0.44 }
 material = { color = [1.0, 0.35, 0.68], emissive = [1.0, 0.25, 0.62], emissive_strength = 3.6, roughness = 0.1, metallic = 0.4 }
-point_light = { color = [1.0, 0.30, 0.65], intensity = 10.0, range = 9.5 }
+point_light = { color = [1.0, 0.30, 0.65], intensity = 14.0, range = 11.5 }
 bob = { amplitude = 0.25, frequency = 1.1, base_y = 1.3 }
 
 [[entity]]
@@ -96,7 +96,7 @@ tags = ["orb", "pickup"]
 position = [5.8, 1.3, 1.5]
 mesh = { shape = "sphere", radius = 0.44 }
 material = { color = [0.20, 1.0, 0.56], emissive = [0.16, 0.95, 0.50], emissive_strength = 3.6, roughness = 0.1, metallic = 0.4 }
-point_light = { color = [0.20, 1.0, 0.55], intensity = 10.0, range = 9.5 }
+point_light = { color = [0.20, 1.0, 0.55], intensity = 14.0, range = 11.5 }
 bob = { amplitude = 0.25, frequency = 0.85, base_y = 1.3 }
 
 [[entity]]
@@ -105,7 +105,7 @@ tags = ["orb", "pickup"]
 position = [-4.6, 1.35, -5.8]
 mesh = { shape = "sphere", radius = 0.44 }
 material = { color = [1.0, 0.52, 0.12], emissive = [1.0, 0.44, 0.10], emissive_strength = 3.6, roughness = 0.1, metallic = 0.4 }
-point_light = { color = [1.0, 0.48, 0.12], intensity = 10.0, range = 9.5 }
+point_light = { color = [1.0, 0.48, 0.12], intensity = 14.0, range = 11.5 }
 bob = { amplitude = 0.25, frequency = 1.0, base_y = 1.35 }
 
 [[entity]]
@@ -114,7 +114,7 @@ tags = ["orb", "pickup"]
 position = [4.6, 1.35, -5.8]
 mesh = { shape = "sphere", radius = 0.44 }
 material = { color = [0.58, 0.38, 1.0], emissive = [0.52, 0.30, 1.0], emissive_strength = 3.6, roughness = 0.1, metallic = 0.4 }
-point_light = { color = [0.55, 0.32, 1.0], intensity = 10.0, range = 9.5 }
+point_light = { color = [0.55, 0.32, 1.0], intensity = 14.0, range = 11.5 }
 bob = { amplitude = 0.25, frequency = 1.2, base_y = 1.35 }
 
 # --- Patrolling Moving Obstacle + Arena Architecture ---

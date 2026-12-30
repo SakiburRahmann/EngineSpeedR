@@ -157,23 +157,31 @@ fn sample_shadow(shadow_pos: vec4<f32>, n_dot_l: f32, _frag_xy: vec2<f32>) -> f3
     if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || proj.z < 0.0 || proj.z > 1.0) {
         return 1.0;
     }
-    let bias = max(0.0014 * (1.0 - n_dot_l), 0.0004);
+    let bias = max(0.0018 * (1.0 - n_dot_l), 0.0006);
     let depth = proj.z - bias;
     if (globals.light_dir.w < 0.5) {
         return textureSampleCompareLevel(shadow_map, shadow_sampler, uv, depth);
     }
-    // 9-tap tent-weighted PCF (1-2-1 / 2-4-2 / 1-2-1) for soft smooth shadow penumbras at zero extra cost
-    let texel = globals.sky_horizon.w * 1.45;
-    var sum = 0.0;
-    for (var x = -1; x <= 1; x++) {
-        let wx = select(1.0, 2.0, x == 0);
-        for (var y = -1; y <= 1; y++) {
-            let wy = select(1.0, 2.0, y == 0);
-            let offset = vec2<f32>(f32(x), f32(y)) * texel;
-            sum += textureSampleCompareLevel(shadow_map, shadow_sampler, uv + offset, depth) * (wx * wy);
-        }
+    // Fast 12-tap precomputed Poisson-disk PCF with single per-pixel rotation (silky soft penumbras, 0 trig inside loop)
+    let texel = globals.sky_horizon.w * 3.2;
+    let angle = hash21(_frag_xy * 0.5) * 6.2831853;
+    let ca = cos(angle);
+    let sa = sin(angle);
+    let disk = array<vec2<f32>, 12>(
+        vec2<f32>(-0.326, -0.406), vec2<f32>(-0.840, -0.074),
+        vec2<f32>(-0.696,  0.457), vec2<f32>(-0.203,  0.621),
+        vec2<f32>( 0.962, -0.195), vec2<f32>( 0.473, -0.480),
+        vec2<f32>( 0.519,  0.767), vec2<f32>( 0.185, -0.893),
+        vec2<f32>( 0.507,  0.064), vec2<f32>( 0.896,  0.412),
+        vec2<f32>(-0.322, -0.933), vec2<f32>(-0.792, -0.598),
+    );
+    var sum = textureSampleCompareLevel(shadow_map, shadow_sampler, uv, depth);
+    for (var i = 0; i < 12; i++) {
+        let d = disk[i];
+        let rot = vec2<f32>(d.x * ca - d.y * sa, d.x * sa + d.y * ca) * texel;
+        sum += textureSampleCompareLevel(shadow_map, shadow_sampler, uv + rot, depth);
     }
-    return sum / 16.0;
+    return sum / 13.0;
 }
 
 fn eval_sky(dir: vec3<f32>, include_sun: bool) -> vec3<f32> {
@@ -181,8 +189,9 @@ fn eval_sky(dir: vec3<f32>, include_sun: bool) -> vec3<f32> {
     let horizon_mix = pow(1.0 - clamp(d.y * 2.8, 0.0, 1.0), 1.65);
     var col = mix(globals.sky_zenith.xyz, globals.sky_horizon.xyz, horizon_mix);
     if (d.y < 0.0) {
-        let g = clamp(-d.y * 4.0, 0.0, 1.0);
-        col = mix(globals.sky_horizon.xyz * 0.88, globals.ambient_ground.xyz * 0.65, g);
+        let g = clamp(-d.y * 2.2, 0.0, 1.0);
+        let floor_haze = max(globals.fog_color.xyz * 0.55, globals.ambient_ground.xyz);
+        col = mix(globals.sky_horizon.xyz * 0.90, floor_haze, g);
     }
     if (include_sun) {
         let l = normalize(globals.light_dir.xyz);
@@ -251,7 +260,8 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let shadow = sample_shadow(in.shadow_pos, n_dot_l, in.clip_pos.xy);
     var direct = eval_pbr_light(n_geom, v, l, sun_rad, albedo, metallic, roughness, f0) * shadow;
 
-    // Up to 16 dynamic Point Lights + cheap multi-bounce indirect wrap GI approximation
+    // Up to 16 dynamic Point Lights with soft spherical area-light falloff + wide GI color bleed
+    // (visibly illuminates inside sun shadows like real glowing energy sources / Lumen GI!)
     var indirect_bounce = vec3<f32>(0.0);
     let pl_count = i32(globals.fog_color.w);
     for (var i = 0; i < pl_count; i++) {
@@ -261,23 +271,33 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         let range = max(pl.pos_range.w, 0.01);
         if (dist < range) {
             let pl_dir = to_pl / max(dist, 0.001);
-            let falloff = clamp(1.0 - dist / range, 0.0, 1.0);
-            let atten = (falloff * falloff) / (1.0 + dist * dist * 0.11);
+            let norm_d = dist / range;
+            // Smooth quartic window (Unreal Engine physical falloff) hits exact 0 at range
+            let w = clamp(1.0 - norm_d * norm_d * norm_d * norm_d, 0.0, 1.0);
+            let window = w * w;
+            // Soft area-light radius (0.85m) prevents tiny harsh pinpoints & spreads warm pools across tiles
+            let atten = window / (dist * dist * 0.18 + 0.72);
             let rad = pl.color_intensity.xyz * pl.color_intensity.w * atten;
             direct += eval_pbr_light(n_geom, v, pl_dir, rad, albedo, metallic, roughness, f0);
-            // Soft wrap indirect color bleed (lightweight GI feel for shadows near glowing objects)
-            let wrap = clamp((dot(n_geom, pl_dir) + 0.55) / 1.55, 0.0, 1.0);
-            indirect_bounce += rad * albedo * (1.0 - metallic) * wrap * 0.075;
+            // Wide indirect diffuse bounce lifts dark shadows and tints nearby walls/pillars organically
+            let wrap = clamp((dot(n_geom, pl_dir) + 0.72) / 1.72, 0.0, 1.0);
+            let lift_albedo = max(albedo, vec3<f32>(0.06));
+            indirect_bounce += rad * lift_albedo * (1.0 - metallic * 0.5) * wrap * 0.24;
         }
     }
 
-    // Hemisphere irradiance + roughness-aware procedural sky IBL reflections
+    // Multi-bounce outdoor GI: cool blue sky irradiance + subtle warm sunlit ground bounce inside shadows
     let hemi = n_geom.y * 0.5 + 0.5;
-    let ambient_col = mix(globals.ambient_ground.xyz, globals.ambient_sky.xyz, hemi);
-    // Analytical ground-contact AO darkens bases of pillars/walls right near y = 0
+    let sky_gi = mix(globals.ambient_ground.xyz * 1.15, globals.ambient_sky.xyz * 1.45, hemi);
+    let ambient_col = sky_gi;
+    // Soft contact AO only at vertical wall/pillar bases so open floors stay luminous
     let side_mask = clamp(1.0 - abs(n_geom.y), 0.0, 1.0);
-    let contact_ao = mix(1.0, mix(0.76, 1.0, smoothstep(-0.05, 0.85, in.world_pos.y)), side_mask);
-    let sun_bounce = globals.light_color.xyz * globals.light_color.w * 0.045 * clamp(0.45 - n_geom.y * 0.55, 0.0, 1.0);
+    let contact_ao = mix(1.0, mix(0.74, 1.0, smoothstep(-0.05, 0.90, in.world_pos.y)), side_mask);
+    // Warm sunlight reflected upward off the arena floor onto shadowed vertical walls & undersides
+    let bounce_dir = clamp(0.65 - n_geom.y * 0.45, 0.0, 1.0);
+    let sun_bounce = globals.light_color.xyz * globals.light_color.w * 0.095 * bounce_dir;
+    // Soft sky shadow fill prevents shadows from collapsing into dead rigid black cutouts
+    let shadow_fill = mix(1.0, 1.28, 1.0 - shadow);
 
     let refl = reflect(-v, n_geom);
     let sharp_refl = eval_sky(refl, false);
@@ -286,14 +306,20 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
 
     let env_fres = fresnel_schlick_roughness(n_dot_v, f0, roughness);
     let kd_amb = (vec3<f32>(1.0) - env_fres) * (1.0 - metallic);
-    let ambient_diff = kd_amb * albedo * (ambient_col * globals.ambient_sky.w + sun_bounce) * contact_ao;
+    let ambient_diff = kd_amb * albedo * (ambient_col * globals.ambient_sky.w * shadow_fill + sun_bounce) * contact_ao;
     let ambient_spec = ibl_refl * env_fres * (1.0 - roughness * 0.58) * (globals.ambient_sky.w * 0.95 + 0.14) * contact_ao;
 
     // Subtle atmospheric grazing rim highlight for figure-ground separation
     let rim = pow(clamp(1.0 - n_dot_v, 0.0, 1.0), 3.6) * 0.18 * (1.0 - roughness * 0.55);
     let rim_col = mix(globals.sky_horizon.xyz, globals.light_color.xyz * 0.6, max(dot(refl, l), 0.0) * shadow) * rim;
 
-    var color = direct + indirect_bounce + ambient_diff + ambient_spec + rim_col + emissive;
+    var final_emissive = emissive;
+    if (is_emissive && obj.checker.w <= 0.0) {
+        let fres_core = pow(clamp(1.0 - n_dot_v, 0.0, 1.0), 1.85);
+        // Bright incandescent rim, deeper rich luminous core so spheres/cubes read as 3D energy sources!
+        final_emissive = emissive * mix(0.58, 1.42, fres_core);
+    }
+    var color = direct + indirect_bounce + ambient_diff + ambient_spec + rim_col + final_emissive;
 
     // Distance fog matching horizon
     let dist = length(globals.camera_pos.xyz - in.world_pos);
