@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::Path;
 
-use crate::components::{BodyType, Collider, Material, MeshShape, RigidBody, Spin, Bob};
+use crate::components::{Bob, BodyType, Collider, Material, MeshShape, Patrol, PointLight, RigidBody, Spin};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -36,6 +36,10 @@ impl QualityPreset {
         !matches!(self, Self::Low)
     }
 
+    pub fn bloom_enabled(self) -> bool {
+        !matches!(self, Self::Low)
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Low => "low",
@@ -53,16 +57,18 @@ pub struct SceneMetadata {
     pub tick_hz: u32,
     pub gravity: [f32; 3],
     pub description: String,
+    pub script: Option<String>,
 }
 
 impl Default for SceneMetadata {
     fn default() -> Self {
         Self {
             name: "Untitled Scene".to_string(),
-            version: 1,
+            version: 2,
             tick_hz: 60,
             gravity: [0.0, -9.81, 0.0],
             description: String::new(),
+            script: None,
         }
     }
 }
@@ -75,16 +81,20 @@ pub struct CameraDef {
     pub fov_deg: f32,
     pub near: f32,
     pub far: f32,
+    pub follow_entity: Option<String>,
+    pub follow_offset: [f32; 3],
 }
 
 impl Default for CameraDef {
     fn default() -> Self {
         Self {
-            position: [12.0, 9.0, 14.0],
-            target: [0.0, 1.5, 0.0],
-            fov_deg: 50.0,
+            position: [0.0, 5.2, 15.6],
+            target: [0.0, 2.0, 0.0],
+            fov_deg: 48.0,
             near: 0.1,
-            far: 200.0,
+            far: 220.0,
+            follow_entity: None,
+            follow_offset: [0.0, 6.2, 11.5],
         }
     }
 }
@@ -103,12 +113,12 @@ pub struct LightDef {
 impl Default for LightDef {
     fn default() -> Self {
         Self {
-            direction: [-0.55, -0.82, -0.45],
-            color: [1.0, 0.94, 0.84],
-            intensity: 3.4,
-            ambient_sky: [0.42, 0.58, 0.85],
-            ambient_ground: [0.22, 0.19, 0.16],
-            ambient_intensity: 0.45,
+            direction: [0.65, -0.52, -0.55],
+            color: [1.0, 0.91, 0.76],
+            intensity: 4.8,
+            ambient_sky: [0.34, 0.56, 0.92],
+            ambient_ground: [0.16, 0.14, 0.13],
+            ambient_intensity: 0.30,
         }
     }
 }
@@ -121,17 +131,21 @@ pub struct EnvironmentDef {
     pub fog_color: [f32; 3],
     pub fog_density: f32,
     pub exposure: f32,
+    pub bloom_strength: f32,
+    pub bloom_threshold: f32,
     pub quality: QualityPreset,
 }
 
 impl Default for EnvironmentDef {
     fn default() -> Self {
         Self {
-            sky_zenith: [0.10, 0.22, 0.46],
-            sky_horizon: [0.64, 0.74, 0.86],
-            fog_color: [0.58, 0.68, 0.80],
-            fog_density: 0.012,
-            exposure: 1.05,
+            sky_zenith: [0.06, 0.20, 0.56],
+            sky_horizon: [0.76, 0.82, 0.92],
+            fog_color: [0.66, 0.74, 0.86],
+            fog_density: 0.006,
+            exposure: 1.06,
+            bloom_strength: 0.38,
+            bloom_threshold: 1.05,
             quality: QualityPreset::Medium,
         }
     }
@@ -148,6 +162,7 @@ pub struct MaterialDef {
     pub checker: bool,
     pub checker_scale: f32,
     pub checker_color: [f32; 3],
+    pub texture: Option<String>,
 }
 
 impl Default for MaterialDef {
@@ -161,6 +176,7 @@ impl Default for MaterialDef {
             checker: false,
             checker_scale: 1.0,
             checker_color: [0.32, 0.35, 0.40],
+            texture: None,
         }
     }
 }
@@ -176,6 +192,7 @@ impl From<MaterialDef> for Material {
             checker: m.checker,
             checker_scale: m.checker_scale.max(0.05),
             checker_color: m.checker_color,
+            texture: m.texture,
         }
     }
 }
@@ -191,6 +208,7 @@ impl From<&Material> for MaterialDef {
             checker: m.checker,
             checker_scale: m.checker_scale,
             checker_color: m.checker_color,
+            texture: m.texture.clone(),
         }
     }
 }
@@ -207,6 +225,8 @@ pub struct PhysicsDef {
     pub linear_damping: f32,
     pub angular_damping: f32,
     pub gravity_scale: f32,
+    pub sensor: bool,
+    pub lock_rotation: bool,
     pub collider: Option<Collider>,
 }
 
@@ -222,13 +242,15 @@ impl Default for PhysicsDef {
             linear_damping: 0.05,
             angular_damping: 0.08,
             gravity_scale: 1.0,
+            sensor: false,
+            lock_rotation: false,
             collider: None,
         }
     }
 }
 
 impl PhysicsDef {
-    pub fn into_body_and_collider(self, mesh: Option<MeshShape>) -> (RigidBody, Option<Collider>) {
+    pub fn into_body_and_collider(self, mesh: Option<&MeshShape>) -> (RigidBody, Option<Collider>) {
         let collider = self.collider.or_else(|| mesh.map(Collider::from_mesh));
         let rb = RigidBody {
             body_type: self.body,
@@ -240,6 +262,8 @@ impl PhysicsDef {
             linear_damping: self.linear_damping.max(0.0),
             angular_damping: self.angular_damping.max(0.0),
             gravity_scale: self.gravity_scale,
+            sensor: self.sensor,
+            lock_rotation: self.lock_rotation,
         };
         (rb, collider)
     }
@@ -263,9 +287,13 @@ pub struct EntityDef {
     #[serde(default)]
     pub physics: Option<PhysicsDef>,
     #[serde(default)]
+    pub point_light: Option<PointLight>,
+    #[serde(default)]
     pub spin: Option<Spin>,
     #[serde(default)]
     pub bob: Option<Bob>,
+    #[serde(default)]
+    pub patrol: Option<Patrol>,
 }
 
 fn default_position() -> [f32; 3] {
@@ -301,6 +329,7 @@ pub struct ValidationIssue {
 pub struct ValidationReport {
     pub valid: bool,
     pub entity_count: usize,
+    pub point_light_count: usize,
     pub issue_count: usize,
     pub issues: Vec<ValidationIssue>,
 }
@@ -331,6 +360,7 @@ impl SceneFile {
     pub fn validate(&self) -> ValidationReport {
         let mut issues = Vec::new();
         let mut seen_names = HashSet::new();
+        let mut point_light_count = 0;
 
         if self.scene.tick_hz == 0 || self.scene.tick_hz > 240 {
             issues.push(ValidationIssue {
@@ -378,7 +408,7 @@ impl SceneFile {
                 });
             }
 
-            if let Some(mesh) = e.mesh {
+            if let Some(mesh) = &e.mesh {
                 match mesh {
                     MeshShape::Box { size } if size.iter().any(|v| *v <= 0.0) => {
                         issues.push(ValidationIssue {
@@ -387,14 +417,14 @@ impl SceneFile {
                             message: "Box size must be positive on all axes".into(),
                         });
                     }
-                    MeshShape::Sphere { radius } if radius <= 0.0 => {
+                    MeshShape::Sphere { radius } if *radius <= 0.0 => {
                         issues.push(ValidationIssue {
                             severity: "error".into(),
                             path: format!("{prefix}.mesh.radius"),
                             message: "Sphere radius must be positive".into(),
                         });
                     }
-                    MeshShape::Cylinder { radius, height } if radius <= 0.0 || height <= 0.0 => {
+                    MeshShape::Cylinder { radius, height } if *radius <= 0.0 || *height <= 0.0 => {
                         issues.push(ValidationIssue {
                             severity: "error".into(),
                             path: format!("{prefix}.mesh"),
@@ -408,16 +438,24 @@ impl SceneFile {
                             message: "Plane size must be positive".into(),
                         });
                     }
+                    MeshShape::Gltf { path } if path.trim().is_empty() => {
+                        issues.push(ValidationIssue {
+                            severity: "error".into(),
+                            path: format!("{prefix}.mesh.path"),
+                            message: "glTF mesh path cannot be empty".into(),
+                        });
+                    }
                     _ => {}
                 }
             }
 
-            if let Some(mat) = &e.material {
-                if mat.roughness < 0.04 || mat.roughness > 1.0 {
+            if e.point_light.is_some() {
+                point_light_count += 1;
+                if point_light_count > 16 {
                     issues.push(ValidationIssue {
                         severity: "warning".into(),
-                        path: format!("{prefix}.material.roughness"),
-                        message: "Roughness will be clamped to [0.04, 1.0]".into(),
+                        path: format!("{prefix}.point_light"),
+                        message: "Renderer supports up to 16 active point lights per frame".into(),
                     });
                 }
             }
@@ -430,13 +468,6 @@ impl SceneFile {
                         message: "Dynamic rigid body mass must be > 0".into(),
                     });
                 }
-                if ph.collider.is_none() && e.mesh.is_none() {
-                    issues.push(ValidationIssue {
-                        severity: "warning".into(),
-                        path: format!("{prefix}.physics"),
-                        message: "Physics body has no mesh and no explicit collider".into(),
-                    });
-                }
             }
         }
 
@@ -444,6 +475,7 @@ impl SceneFile {
         ValidationReport {
             valid: !has_error,
             entity_count: self.entities.len(),
+            point_light_count,
             issue_count: issues.len(),
             issues,
         }

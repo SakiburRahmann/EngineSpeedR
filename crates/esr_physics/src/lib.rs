@@ -1,9 +1,12 @@
 use bevy_ecs::prelude::Entity;
-use esr_core::{BodyType, Collider, EngineWorld, MeshShape, Name, RigidBody, Transform};
+use esr_core::{
+    BodyType, Collider, CollisionEvent, EngineWorld, MeshShape, Name, RigidBody, Transform,
+};
 use glam::{Quat, Vec3};
 use rapier3d::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use rapier3d::crossbeam::channel;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RaycastHit {
@@ -89,7 +92,7 @@ impl PhysicsWorld {
                 Translation::new(tf.position.x, tf.position.y, tf.position.z),
                 rot,
             );
-            let builder = match rb.body_type {
+            let mut builder = match rb.body_type {
                 BodyType::Static => RigidBodyBuilder::fixed(),
                 BodyType::Dynamic => RigidBodyBuilder::dynamic()
                     .linvel(vector![
@@ -108,11 +111,14 @@ impl PhysicsWorld {
                     .additional_mass(rb.mass),
                 BodyType::Kinematic => RigidBodyBuilder::kinematic_position_based(),
             };
+            if rb.lock_rotation {
+                builder = builder.lock_rotations();
+            }
             let handle = self.rigid_body_set.insert(builder.position(iso).build());
             self.entity_to_body.insert(entity, handle);
             self.body_to_entity.insert(handle, entity);
 
-            let effective_col = col.copied().or_else(|| mesh.copied().map(Collider::from_mesh));
+            let effective_col = col.copied().or_else(|| mesh.map(Collider::from_mesh));
             if let Some(c) = effective_col {
                 let s = tf.scale;
                 let cb = match c {
@@ -133,7 +139,11 @@ impl PhysicsWorld {
                     ),
                 };
                 let c_handle = self.collider_set.insert_with_parent(
-                    cb.restitution(rb.restitution).friction(rb.friction).build(),
+                    cb.restitution(rb.restitution)
+                        .friction(rb.friction)
+                        .sensor(rb.sensor)
+                        .active_events(ActiveEvents::COLLISION_EVENTS)
+                        .build(),
                     handle,
                     &mut self.rigid_body_set,
                 );
@@ -141,20 +151,25 @@ impl PhysicsWorld {
             }
         }
         self.query_pipeline.update(&self.collider_set);
+        world.physics_dirty = false;
     }
 
     pub fn step(&mut self, world: &mut EngineWorld) {
+        if world.physics_dirty {
+            self.sync_from_ecs(world);
+        }
         let dt = world.fixed_dt();
         self.integration_parameters.dt = dt;
         world.step_procedural_components(dt);
+        world.collision_events.clear();
 
-        // Push kinematic transforms into Rapier before stepping
+        // Push kinematic transforms & dynamic velocity overrides into Rapier
         {
             let mut q = world.ecs.query::<(Entity, &Transform, &RigidBody)>();
             for (entity, tf, rb) in q.iter(&world.ecs) {
-                if rb.body_type == BodyType::Kinematic {
-                    if let Some(&handle) = self.entity_to_body.get(&entity) {
-                        if let Some(body) = self.rigid_body_set.get_mut(handle) {
+                if let Some(&handle) = self.entity_to_body.get(&entity) {
+                    if let Some(body) = self.rigid_body_set.get_mut(handle) {
+                        if rb.body_type == BodyType::Kinematic {
                             let rot = nalgebra::UnitQuaternion::from_quaternion(
                                 nalgebra::Quaternion::new(
                                     tf.rotation.w,
@@ -173,8 +188,11 @@ impl PhysicsWorld {
             }
         }
 
+        let (col_tx, col_rx) = channel::unbounded();
+        let (frc_tx, _frc_rx) = channel::unbounded();
+        let event_handler = ChannelEventCollector::new(col_tx, frc_tx);
         let physics_hooks = ();
-        let event_handler = ();
+
         self.physics_pipeline.step(
             &self.gravity,
             &self.integration_parameters,
@@ -190,6 +208,32 @@ impl PhysicsWorld {
             &physics_hooks,
             &event_handler,
         );
+
+        // Collect started collision/sensor events
+        while let Ok(ev) = col_rx.try_recv() {
+            if let rapier3d::prelude::CollisionEvent::Started(c1, c2, flags) = ev {
+                if let (Some(&e1), Some(&e2)) = (
+                    self.collider_to_entity.get(&c1),
+                    self.collider_to_entity.get(&c2),
+                ) {
+                    let n1 = world
+                        .ecs
+                        .get::<Name>(e1)
+                        .map(|n| n.0.clone())
+                        .unwrap_or_default();
+                    let n2 = world
+                        .ecs
+                        .get::<Name>(e2)
+                        .map(|n| n.0.clone())
+                        .unwrap_or_default();
+                    world.collision_events.push(CollisionEvent {
+                        a: n1,
+                        b: n2,
+                        sensor: flags.contains(CollisionEventFlags::SENSOR),
+                    });
+                }
+            }
+        }
 
         // Pull dynamic transforms and velocities back into ECS
         let mut q = world.ecs.query::<(Entity, &mut Transform, &mut RigidBody)>();
@@ -230,6 +274,27 @@ impl PhysicsWorld {
         false
     }
 
+    pub fn set_linear_velocity(&mut self, entity: Entity, vel: [f32; 3]) -> bool {
+        if let Some(&handle) = self.entity_to_body.get(&entity) {
+            if let Some(body) = self.rigid_body_set.get_mut(handle) {
+                body.set_linvel(vector![vel[0], vel[1], vel[2]], true);
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn set_position(&mut self, entity: Entity, pos: [f32; 3]) -> bool {
+        if let Some(&handle) = self.entity_to_body.get(&entity) {
+            if let Some(body) = self.rigid_body_set.get_mut(handle) {
+                body.set_translation(vector![pos[0], pos[1], pos[2]], true);
+                body.set_linvel(vector![0.0, 0.0, 0.0], true);
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn raycast(
         &self,
         world: &EngineWorld,
@@ -245,14 +310,13 @@ impl PhysicsWorld {
             point![origin[0], origin[1], origin[2]],
             vector![dir.x, dir.y, dir.z],
         );
-        let filter = QueryFilter::default();
         let (col_handle, inter) = self.query_pipeline.cast_ray_and_get_normal(
             &self.rigid_body_set,
             &self.collider_set,
             &ray,
             max_toi,
             true,
-            filter,
+            QueryFilter::default(),
         )?;
         let hit_pt = ray.point_at(inter.time_of_impact);
         let entity = self.collider_to_entity.get(&col_handle).copied()?;
@@ -267,6 +331,24 @@ impl PhysicsWorld {
             point: [hit_pt.x, hit_pt.y, hit_pt.z],
             normal: [inter.normal.x, inter.normal.y, inter.normal.z],
         })
+    }
+
+    pub fn is_grounded(&self, world: &EngineWorld, entity: Entity, probe_dist: f32) -> bool {
+        let Some(tf) = world.ecs.get::<Transform>(entity) else {
+            return false;
+        };
+        let exclude = self.entity_to_body.get(&entity).copied();
+        let ray = Ray::new(
+            point![tf.position.x, tf.position.y, tf.position.z],
+            vector![0.0, -1.0, 0.0],
+        );
+        let mut filter = QueryFilter::default();
+        if let Some(h) = exclude {
+            filter = filter.exclude_rigid_body(h);
+        }
+        self.query_pipeline
+            .cast_ray(&self.rigid_body_set, &self.collider_set, &ray, probe_dist, true, filter)
+            .is_some()
     }
 }
 
@@ -292,8 +374,10 @@ mod tests {
                 body: BodyType::Static,
                 ..Default::default()
             }),
+            point_light: None,
             spin: None,
             bob: None,
+            patrol: None,
         });
         s.entities.push(EntityDef {
             name: "crate".into(),
@@ -308,8 +392,10 @@ mod tests {
                 restitution: 0.2,
                 ..Default::default()
             }),
+            point_light: None,
             spin: None,
             bob: None,
+            patrol: None,
         });
 
         let mut w1 = EngineWorld::from_scene(&s).unwrap();

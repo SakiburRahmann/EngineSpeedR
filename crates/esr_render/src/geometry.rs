@@ -1,6 +1,8 @@
+use anyhow::{Context, Result};
 use bytemuck::{Pod, Zeroable};
 use esr_core::MeshShape;
 use std::f32::consts::TAU;
+use std::path::Path;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
@@ -41,19 +43,59 @@ pub struct MeshData {
     pub indices: Vec<u32>,
 }
 
+pub fn load_gltf_mesh(path: impl AsRef<Path>) -> Result<MeshData> {
+    let p = path.as_ref();
+    let (doc, buffers, _) =
+        gltf::import(p).with_context(|| format!("Failed to load glTF asset '{}'", p.display()))?;
+    let mut vertices = Vec::new();
+    let mut indices = Vec::new();
+    for mesh in doc.meshes() {
+        for prim in mesh.primitives() {
+            let reader = prim.reader(|buf| Some(&buffers[buf.index()]));
+            let Some(pos_iter) = reader.read_positions() else {
+                continue;
+            };
+            let positions: Vec<[f32; 3]> = pos_iter.collect();
+            let normals: Vec<[f32; 3]> = reader
+                .read_normals()
+                .map(|it| it.collect())
+                .unwrap_or_else(|| vec![[0.0, 1.0, 0.0]; positions.len()]);
+            let uvs: Vec<[f32; 2]> = reader
+                .read_tex_coords(0)
+                .map(|tc| tc.into_f32().collect())
+                .unwrap_or_else(|| vec![[0.0, 0.0]; positions.len()]);
+            let base = vertices.len() as u32;
+            for i in 0..positions.len() {
+                vertices.push(Vertex {
+                    position: positions[i],
+                    normal: normals.get(i).copied().unwrap_or([0.0, 1.0, 0.0]),
+                    uv: uvs.get(i).copied().unwrap_or([0.0, 0.0]),
+                });
+            }
+            if let Some(ind_iter) = reader.read_indices() {
+                for idx in ind_iter.into_u32() {
+                    indices.push(base + idx);
+                }
+            } else {
+                for i in 0..positions.len() as u32 {
+                    indices.push(base + i);
+                }
+            }
+        }
+    }
+    if vertices.is_empty() {
+        anyhow::bail!("glTF asset '{}' contained no mesh geometry", p.display());
+    }
+    Ok(MeshData { vertices, indices })
+}
+
 pub fn build_unit_box() -> MeshData {
     let faces: [([f32; 3], [[f32; 3]; 4]); 6] = [
-        // +Z
         ([0.0, 0.0, 1.0], [[-0.5, -0.5, 0.5], [0.5, -0.5, 0.5], [0.5, 0.5, 0.5], [-0.5, 0.5, 0.5]]),
-        // -Z
         ([0.0, 0.0, -1.0], [[0.5, -0.5, -0.5], [-0.5, -0.5, -0.5], [-0.5, 0.5, -0.5], [0.5, 0.5, -0.5]]),
-        // +X
         ([1.0, 0.0, 0.0], [[0.5, -0.5, 0.5], [0.5, -0.5, -0.5], [0.5, 0.5, -0.5], [0.5, 0.5, 0.5]]),
-        // -X
         ([-1.0, 0.0, 0.0], [[-0.5, -0.5, -0.5], [-0.5, -0.5, 0.5], [-0.5, 0.5, 0.5], [-0.5, 0.5, -0.5]]),
-        // +Y
         ([0.0, 1.0, 0.0], [[-0.5, 0.5, 0.5], [0.5, 0.5, 0.5], [0.5, 0.5, -0.5], [-0.5, 0.5, -0.5]]),
-        // -Y
         ([0.0, -1.0, 0.0], [[-0.5, -0.5, -0.5], [0.5, -0.5, -0.5], [0.5, -0.5, 0.5], [-0.5, -0.5, 0.5]]),
     ];
     let uvs = [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]];
@@ -120,7 +162,6 @@ pub fn build_unit_cylinder(segments: u32) -> MeshData {
     let mut vertices = Vec::new();
     let mut indices = Vec::new();
 
-    // Side wall
     for i in 0..=segments {
         let u = i as f32 / segments as f32;
         let a = u * TAU;
@@ -133,7 +174,6 @@ pub fn build_unit_cylinder(segments: u32) -> MeshData {
         indices.extend_from_slice(&[b, b + 1, b + 2, b + 2, b + 1, b + 3]);
     }
 
-    // Top cap
     let top_center = vertices.len() as u32;
     vertices.push(Vertex { position: [0.0, 0.5, 0.0], normal: [0.0, 1.0, 0.0], uv: [0.5, 0.5] });
     for i in 0..=segments {
@@ -149,7 +189,6 @@ pub fn build_unit_cylinder(segments: u32) -> MeshData {
         indices.extend_from_slice(&[top_center, top_center + 1 + i + 1, top_center + 1 + i]);
     }
 
-    // Bottom cap
     let bot_center = vertices.len() as u32;
     vertices.push(Vertex { position: [0.0, -0.5, 0.0], normal: [0.0, -1.0, 0.0], uv: [0.5, 0.5] });
     for i in 0..=segments {
@@ -168,11 +207,12 @@ pub fn build_unit_cylinder(segments: u32) -> MeshData {
     MeshData { vertices, indices }
 }
 
-pub fn shape_scale(shape: MeshShape) -> glam::Vec3 {
+pub fn shape_scale(shape: &MeshShape) -> glam::Vec3 {
     match shape {
-        MeshShape::Box { size } => glam::Vec3::from_array(size),
-        MeshShape::Sphere { radius } => glam::Vec3::splat(radius),
-        MeshShape::Cylinder { radius, height } => glam::Vec3::new(radius, height, radius),
+        MeshShape::Box { size } => glam::Vec3::from_array(*size),
+        MeshShape::Sphere { radius } => glam::Vec3::splat(*radius),
+        MeshShape::Cylinder { radius, height } => glam::Vec3::new(*radius, *height, *radius),
         MeshShape::Plane { size } => glam::Vec3::new(size[0], 1.0, size[1]),
+        MeshShape::Gltf { .. } => glam::Vec3::ONE,
     }
 }

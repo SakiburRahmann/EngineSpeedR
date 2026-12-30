@@ -21,4 +21,6 @@ wgpu.workspace = true
 winit.workspace = true
 esr_core.workspace = true
 esr_physics.workspace = true
+esr_audio.workspace = true
+esr_script.workspace = true
 esr_render.workspace = true

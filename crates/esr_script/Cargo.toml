@@ -1,0 +1,13 @@
+[package]
+name = "esr_script"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bevy_ecs.workspace = true
+glam.workspace = true
+rhai.workspace = true
+esr_core.workspace = true
+esr_physics.workspace = true

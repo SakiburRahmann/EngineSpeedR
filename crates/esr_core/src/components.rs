@@ -52,15 +52,20 @@ impl Transform {
     pub fn matrix(&self) -> glam::Mat4 {
         glam::Mat4::from_scale_rotation_translation(self.scale, self.rotation, self.position)
     }
+
+    pub fn forward(&self) -> Vec3 {
+        (self.rotation * Vec3::NEG_Z).normalize_or_zero()
+    }
 }
 
-#[derive(Component, Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Component, Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "shape", rename_all = "snake_case")]
 pub enum MeshShape {
     Box { size: [f32; 3] },
     Sphere { radius: f32 },
     Cylinder { radius: f32, height: f32 },
     Plane { size: [f32; 2] },
+    Gltf { path: String },
 }
 
 impl Default for MeshShape {
@@ -81,6 +86,7 @@ pub struct Material {
     pub checker: bool,
     pub checker_scale: f32,
     pub checker_color: [f32; 3],
+    pub texture: Option<String>,
 }
 
 impl Default for Material {
@@ -94,6 +100,7 @@ impl Default for Material {
             checker: false,
             checker_scale: 1.0,
             checker_color: [0.32, 0.35, 0.40],
+            texture: None,
         }
     }
 }
@@ -118,6 +125,8 @@ pub struct RigidBody {
     pub linear_damping: f32,
     pub angular_damping: f32,
     pub gravity_scale: f32,
+    pub sensor: bool,
+    pub lock_rotation: bool,
 }
 
 impl Default for RigidBody {
@@ -132,6 +141,8 @@ impl Default for RigidBody {
             linear_damping: 0.05,
             angular_damping: 0.08,
             gravity_scale: 1.0,
+            sensor: false,
+            lock_rotation: false,
         }
     }
 }
@@ -145,19 +156,39 @@ pub enum Collider {
 }
 
 impl Collider {
-    pub fn from_mesh(shape: MeshShape) -> Self {
+    pub fn from_mesh(shape: &MeshShape) -> Self {
         match shape {
             MeshShape::Box { size } => Self::Box {
                 half_extents: [size[0] * 0.5, size[1] * 0.5, size[2] * 0.5],
             },
-            MeshShape::Sphere { radius } => Self::Sphere { radius },
+            MeshShape::Sphere { radius } => Self::Sphere { radius: *radius },
             MeshShape::Cylinder { radius, height } => Self::Cylinder {
                 half_height: height * 0.5,
-                radius,
+                radius: *radius,
             },
             MeshShape::Plane { size } => Self::Box {
                 half_extents: [size[0] * 0.5, 0.05, size[1] * 0.5],
             },
+            MeshShape::Gltf { .. } => Self::Box {
+                half_extents: [0.5, 0.5, 0.5],
+            },
+        }
+    }
+}
+
+#[derive(Component, Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct PointLight {
+    pub color: [f32; 3],
+    pub intensity: f32,
+    pub range: f32,
+}
+
+impl Default for PointLight {
+    fn default() -> Self {
+        Self {
+            color: [1.0, 0.9, 0.7],
+            intensity: 8.0,
+            range: 14.0,
         }
     }
 }
@@ -173,4 +204,11 @@ pub struct Bob {
     pub amplitude: f32,
     pub frequency: f32,
     pub base_y: f32,
+}
+
+#[derive(Component, Clone, Debug, Serialize, Deserialize)]
+pub struct Patrol {
+    pub point_a: [f32; 3],
+    pub point_b: [f32; 3],
+    pub speed: f32,
 }

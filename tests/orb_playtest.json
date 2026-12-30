@@ -1,0 +1,33 @@
+{
+  "total_ticks": 90,
+  "steps": [
+    {
+      "tick": 2,
+      "hold_keys": [
+        "w"
+      ]
+    },
+    {
+      "tick": 30,
+      "release_keys": [
+        "w"
+      ],
+      "hold_keys": [
+        "d",
+        "e"
+      ]
+    },
+    {
+      "tick": 40,
+      "release_keys": [
+        "e"
+      ]
+    },
+    {
+      "tick": 58,
+      "hold_keys": [
+        "w"
+      ]
+    }
+  ]
+}

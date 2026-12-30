@@ -3,12 +3,14 @@ resolver = "2"
 members = [
     "crates/esr_core",
     "crates/esr_physics",
+    "crates/esr_audio",
+    "crates/esr_script",
     "crates/esr_render",
     "crates/esr_cli",
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
 
@@ -18,9 +20,12 @@ bevy_ecs = "0.15"
 bytemuck = { version = "1", features = ["derive"] }
 clap = { version = "4", features = ["derive"] }
 glam = { version = "0.29", features = ["serde", "bytemuck"] }
-image = { version = "0.25", default-features = false, features = ["png"] }
+gltf = { version = "1.4", features = ["utils", "import"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 pollster = "0.4"
 rapier3d = "0.22"
+rhai = { version = "1.20", default-features = false, features = ["std", "no_closure", "no_module", "no_object"] }
+rodio = { version = "0.19", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.8"
@@ -29,16 +34,16 @@ winit = "0.30"
 
 esr_core = { path = "crates/esr_core" }
 esr_physics = { path = "crates/esr_physics" }
+esr_audio = { path = "crates/esr_audio" }
+esr_script = { path = "crates/esr_script" }
 esr_render = { path = "crates/esr_render" }
 
-# Fast inner-loop dev builds: optimize heavy deps once, compile engine code fast
 [profile.dev]
 opt-level = 1
 
 [profile.dev.package."*"]
 opt-level = 2
 
-# Tiny, fast release binary for shipping games & low-end devices
 [profile.release]
 opt-level = 3
 lto = "thin"

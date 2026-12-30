@@ -1,9 +1,9 @@
 [scene]
 name = "EngineSpeedR Arena"
-version = 1
+version = 2
 tick_hz = 60
 gravity = [0.0, -9.81, 0.0]
-description = "Showcase 3D scene with PBR materials, directional PCF shadows, glowing core, and deterministic falling rigid bodies."
+description = "Showcase 3D scene with PBR materials, PCF shadows, dynamic point light, bloom, glowing core, and deterministic falling rigid bodies."
 
 [camera]
 position = [0.0, 5.2, 15.6]
@@ -26,9 +26,10 @@ sky_horizon = [0.78, 0.84, 0.94]
 fog_color = [0.68, 0.75, 0.86]
 fog_density = 0.005
 exposure = 1.08
+bloom_strength = 0.35
+bloom_threshold = 1.1
 quality = "medium"
 
-# --- Arena Ground ---
 [[entity]]
 name = "ground"
 tags = ["static", "arena"]
@@ -53,7 +54,6 @@ mesh = { shape = "cylinder", radius = 2.7, height = 0.35 }
 material = { color = [0.88, 0.62, 0.20], roughness = 0.24, metallic = 0.88 }
 physics = { body = "static", friction = 0.7 }
 
-# --- Four Architectural Pillars (Framed Cleanly Around Hero Core) ---
 [[entity]]
 name = "pillar_nw"
 tags = ["static", "pillar"]
@@ -86,18 +86,17 @@ mesh = { shape = "box", size = [1.3, 5.2, 1.3] }
 material = { color = [0.80, 0.82, 0.86], roughness = 0.62, metallic = 0.06 }
 physics = { body = "static" }
 
-# --- Glowing Energy Core (Animated Procedural Components) ---
 [[entity]]
 name = "energy_core"
 tags = ["hero", "beacon"]
 position = [0.0, 2.85, 0.0]
 mesh = { shape = "box", size = [1.65, 1.65, 1.65] }
 rotation_deg = [22.0, 45.0, 12.0]
-material = { color = [0.12, 0.82, 1.0], emissive = [0.10, 0.72, 1.0], emissive_strength = 2.8, roughness = 0.14, metallic = 0.65 }
+material = { color = [0.12, 0.82, 1.0], emissive = [0.10, 0.72, 1.0], emissive_strength = 3.0, roughness = 0.14, metallic = 0.65 }
+point_light = { color = [0.12, 0.82, 1.0], intensity = 14.0, range = 14.0 }
 spin = { axis = [0.25, 1.0, 0.15], speed_deg = 42.0 }
 bob = { amplitude = 0.28, frequency = 0.45, base_y = 2.85 }
 
-# --- Dynamic Physics Props (Fall, Stack & Bounce Deterministically) ---
 [[entity]]
 name = "crate_orange_1"
 tags = ["dynamic", "crate"]

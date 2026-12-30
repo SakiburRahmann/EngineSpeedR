@@ -1,8 +1,10 @@
 use anyhow::{Context, Result};
+use esr_audio::AudioEngine;
 use esr_core::{EngineWorld, QualityPreset};
 use esr_physics::PhysicsWorld;
 use esr_render::Renderer;
-use glam::{Quat, Vec3};
+use esr_script::ScriptRuntime;
+use glam::Vec3;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -22,21 +24,40 @@ struct GpuState {
     renderer: Renderer,
 }
 
+fn key_name(code: KeyCode) -> Option<&'static str> {
+    match code {
+        KeyCode::KeyW => Some("w"),
+        KeyCode::KeyA => Some("a"),
+        KeyCode::KeyS => Some("s"),
+        KeyCode::KeyD => Some("d"),
+        KeyCode::KeyQ => Some("q"),
+        KeyCode::KeyE => Some("e"),
+        KeyCode::KeyF => Some("f"),
+        KeyCode::Space => Some("space"),
+        KeyCode::ShiftLeft | KeyCode::ShiftRight => Some("shift"),
+        KeyCode::ArrowUp => Some("up"),
+        KeyCode::ArrowDown => Some("down"),
+        KeyCode::ArrowLeft => Some("left"),
+        KeyCode::ArrowRight => Some("right"),
+        _ => None,
+    }
+}
+
 struct LiveApp {
     scene_path: PathBuf,
     world: EngineWorld,
     physics: PhysicsWorld,
+    scripts: ScriptRuntime,
+    audio: AudioEngine,
     quality: QualityPreset,
     gpu: Option<GpuState>,
 
-    // Camera fly/orbit controls
     yaw: f32,
     pitch: f32,
     cam_pos: Vec3,
     keys: HashSet<KeyCode>,
     right_mouse_down: bool,
 
-    // Timing
     last_frame: Instant,
     accumulator: f32,
     fps_timer: Instant,
@@ -52,6 +73,13 @@ impl LiveApp {
         let quality = quality_override.unwrap_or(world.environment.quality);
         world.environment.quality = quality;
         let physics = PhysicsWorld::from_engine_world(&mut world);
+        let script_path = world
+            .metadata
+            .script
+            .as_deref()
+            .map(|s| ScriptRuntime::resolve_script_path(&scene_path, s));
+        let scripts = ScriptRuntime::new(script_path)?;
+        let audio = AudioEngine::new(true);
 
         let cam_pos = Vec3::from_array(world.camera.position);
         let cam_target = Vec3::from_array(world.camera.target);
@@ -65,6 +93,8 @@ impl LiveApp {
             scene_path,
             world,
             physics,
+            scripts,
+            audio,
             quality,
             gpu: None,
             yaw,
@@ -87,6 +117,14 @@ impl LiveApp {
             Ok(mut w) => {
                 w.environment.quality = self.quality;
                 let p = PhysicsWorld::from_engine_world(&mut w);
+                let sp = w
+                    .metadata
+                    .script
+                    .as_deref()
+                    .map(|s| ScriptRuntime::resolve_script_path(&self.scene_path, s));
+                if let Ok(sc) = ScriptRuntime::new(sp) {
+                    self.scripts = sc;
+                }
                 self.world = w;
                 self.physics = p;
                 self.cam_pos = Vec3::from_array(self.world.camera.position);
@@ -104,7 +142,11 @@ impl LiveApp {
         }
     }
 
-    fn update_camera(&mut self, dt: f32) {
+    fn update_free_camera(&mut self, dt: f32) {
+        // If scene uses follow_entity camera (game mode), don't fight the follow camera
+        if self.world.camera.follow_entity.is_some() {
+            return;
+        }
         let forward = Vec3::new(
             self.pitch.cos() * self.yaw.cos(),
             self.pitch.sin(),
@@ -112,37 +154,20 @@ impl LiveApp {
         )
         .normalize();
         let right = forward.cross(Vec3::Y).normalize();
-        let speed = if self.keys.contains(&KeyCode::ShiftLeft) {
-            16.0
-        } else {
-            7.0
-        };
+        let speed = if self.keys.contains(&KeyCode::ShiftLeft) { 16.0 } else { 7.0 };
         let mut move_dir = Vec3::ZERO;
-        if self.keys.contains(&KeyCode::KeyW) {
-            move_dir += forward;
-        }
-        if self.keys.contains(&KeyCode::KeyS) {
-            move_dir -= forward;
-        }
-        if self.keys.contains(&KeyCode::KeyD) {
-            move_dir += right;
-        }
-        if self.keys.contains(&KeyCode::KeyA) {
-            move_dir -= right;
-        }
-        if self.keys.contains(&KeyCode::KeyE) || self.keys.contains(&KeyCode::Space) {
-            move_dir += Vec3::Y;
-        }
-        if self.keys.contains(&KeyCode::KeyQ) {
-            move_dir -= Vec3::Y;
-        }
+        if self.keys.contains(&KeyCode::KeyW) { move_dir += forward; }
+        if self.keys.contains(&KeyCode::KeyS) { move_dir -= forward; }
+        if self.keys.contains(&KeyCode::KeyD) { move_dir += right; }
+        if self.keys.contains(&KeyCode::KeyA) { move_dir -= right; }
+        if self.keys.contains(&KeyCode::KeyE) || self.keys.contains(&KeyCode::Space) { move_dir += Vec3::Y; }
+        if self.keys.contains(&KeyCode::KeyQ) { move_dir -= Vec3::Y; }
         if move_dir.length_squared() > 0.0 {
             self.cam_pos += move_dir.normalize() * speed * dt;
         }
         let target = self.cam_pos + forward * 10.0;
         self.world.camera.position = [self.cam_pos.x, self.cam_pos.y, self.cam_pos.z];
         self.world.camera.target = [target.x, target.y, target.z];
-        let _ = Quat::IDENTITY;
     }
 
     fn set_quality(&mut self, q: QualityPreset) {
@@ -169,9 +194,7 @@ impl ApplicationHandler for LiveApp {
             backends: esr_render::default_backends(),
             ..Default::default()
         });
-        let surface = instance
-            .create_surface(window.clone())
-            .expect("create surface");
+        let surface = instance.create_surface(window.clone()).expect("create surface");
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::LowPower,
             compatible_surface: Some(&surface),
@@ -190,8 +213,7 @@ impl ApplicationHandler for LiveApp {
             &wgpu::DeviceDescriptor {
                 label: Some("esr_window_device"),
                 required_features: wgpu::Features::empty(),
-                required_limits: wgpu::Limits::downlevel_defaults()
-                    .using_resolution(adapter.limits()),
+                required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
                 memory_hints: wgpu::MemoryHints::MemoryUsage,
             },
             None,
@@ -200,12 +222,7 @@ impl ApplicationHandler for LiveApp {
 
         let size = window.inner_size();
         let caps = surface.get_capabilities(&adapter);
-        let format = caps
-            .formats
-            .iter()
-            .copied()
-            .find(|f| f.is_srgb())
-            .unwrap_or(caps.formats[0]);
+        let format = caps.formats.iter().copied().find(|f| f.is_srgb()).unwrap_or(caps.formats[0]);
         let present_mode = if caps.present_modes.contains(&wgpu::PresentMode::AutoVsync) {
             wgpu::PresentMode::AutoVsync
         } else {
@@ -223,23 +240,8 @@ impl ApplicationHandler for LiveApp {
         };
         surface.configure(&device, &config);
 
-        let renderer = Renderer::new(
-            &device,
-            &adapter_info,
-            format,
-            config.width,
-            config.height,
-            self.quality,
-        );
-
-        self.gpu = Some(GpuState {
-            window,
-            surface,
-            config,
-            device,
-            queue,
-            renderer,
-        });
+        let renderer = Renderer::new(&device, &adapter_info, format, config.width, config.height, self.quality);
+        self.gpu = Some(GpuState { window, surface, config, device, queue, renderer });
         self.last_frame = Instant::now();
     }
 
@@ -252,8 +254,7 @@ impl ApplicationHandler for LiveApp {
                         gpu.config.width = new_size.width;
                         gpu.config.height = new_size.height;
                         gpu.surface.configure(&gpu.device, &gpu.config);
-                        gpu.renderer
-                            .resize(&gpu.device, new_size.width, new_size.height);
+                        gpu.renderer.resize(&gpu.device, new_size.width, new_size.height);
                     }
                 }
             }
@@ -264,24 +265,27 @@ impl ApplicationHandler for LiveApp {
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 if let PhysicalKey::Code(code) = event.physical_key {
-                    match event.state {
-                        ElementState::Pressed => {
-                            if code == KeyCode::Escape {
-                                event_loop.exit();
-                            } else if code == KeyCode::F5 || code == KeyCode::KeyR {
-                                self.reload_scene();
-                            } else if code == KeyCode::Digit1 {
-                                self.set_quality(QualityPreset::Low);
-                            } else if code == KeyCode::Digit2 {
-                                self.set_quality(QualityPreset::Medium);
-                            } else if code == KeyCode::Digit3 {
-                                self.set_quality(QualityPreset::High);
-                            }
-                            self.keys.insert(code);
+                    let pressed = event.state == ElementState::Pressed;
+                    if let Some(name) = key_name(code) {
+                        self.world.input.set_key(name, pressed);
+                    }
+                    if pressed {
+                        if code == KeyCode::Escape {
+                            event_loop.exit();
+                        } else if code == KeyCode::F5 || code == KeyCode::KeyR {
+                            self.reload_scene();
+                        } else if code == KeyCode::Digit1 {
+                            self.set_quality(QualityPreset::Low);
+                        } else if code == KeyCode::Digit2 {
+                            self.set_quality(QualityPreset::Medium);
+                        } else if code == KeyCode::Digit3 {
+                            self.set_quality(QualityPreset::High);
+                        } else if code == KeyCode::KeyM {
+                            self.audio.muted = !self.audio.muted;
                         }
-                        ElementState::Released => {
-                            self.keys.remove(&code);
-                        }
+                        self.keys.insert(code);
+                    } else {
+                        self.keys.remove(&code);
                     }
                 }
             }
@@ -290,9 +294,11 @@ impl ApplicationHandler for LiveApp {
                 let dt = (now - self.last_frame).as_secs_f32().min(0.1);
                 self.last_frame = now;
 
-                // Automatic scene file hot-reload (check every 500ms)
-                if now - self.hot_reload_check > Duration::from_millis(500) {
+                if now - self.hot_reload_check > Duration::from_millis(400) {
                     self.hot_reload_check = now;
+                    if self.scripts.check_hot_reload() {
+                        eprintln!("[speedr] Script hot-reloaded!");
+                    }
                     if let Ok(meta) = std::fs::metadata(&self.scene_path) {
                         if let Ok(mtime) = meta.modified() {
                             if self.scene_mtime != Some(mtime) {
@@ -302,13 +308,16 @@ impl ApplicationHandler for LiveApp {
                     }
                 }
 
-                self.update_camera(dt);
+                self.update_free_camera(dt);
 
                 let fixed_dt = self.world.fixed_dt();
                 self.accumulator += dt;
                 let mut steps = 0;
                 while self.accumulator >= fixed_dt && steps < 4 {
+                    self.scripts.run_tick(&mut self.world, &mut self.physics);
                     self.physics.step(&mut self.world);
+                    self.audio.flush(&mut self.world.audio_queue);
+                    self.world.input.end_frame();
                     self.accumulator -= fixed_dt;
                     steps += 1;
                 }
@@ -326,23 +335,23 @@ impl ApplicationHandler for LiveApp {
                         }
                         Err(_) => return,
                     };
-                    let view = frame
-                        .texture
-                        .create_view(&wgpu::TextureViewDescriptor::default());
-                    let draws = gpu
-                        .renderer
-                        .render_to_view(&gpu.device, &gpu.queue, &view, &mut self.world);
+                    let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
+                    let stats = gpu.renderer.render_to_view(&gpu.device, &gpu.queue, &view, &mut self.world);
                     frame.present();
 
                     self.fps_frames += 1;
                     if now - self.fps_timer >= Duration::from_millis(500) {
                         let fps = self.fps_frames as f32 / (now - self.fps_timer).as_secs_f32();
                         gpu.window.set_title(&format!(
-                            "{} | {:.0} FPS | {} draws | Q:{} | WASD+Drag | F5/R Reload | 1/2/3 Quality",
+                            "{} | {:.0} FPS | {} draws ({} culled) | {} tris | {} lights | {} ptcl | Q:{} | F5/R Reload | M Mute",
                             self.title_base,
                             fps,
-                            draws,
-                            self.quality.label()
+                            stats.draws,
+                            stats.culled,
+                            stats.triangles,
+                            stats.point_lights,
+                            stats.particles,
+                            self.quality.label(),
                         ));
                         self.fps_frames = 0;
                         self.fps_timer = now;
@@ -353,13 +362,8 @@ impl ApplicationHandler for LiveApp {
         }
     }
 
-    fn device_event(
-        &mut self,
-        _event_loop: &ActiveEventLoop,
-        _id: winit::event::DeviceId,
-        event: DeviceEvent,
-    ) {
-        if self.right_mouse_down {
+    fn device_event(&mut self, _event_loop: &ActiveEventLoop, _id: winit::event::DeviceId, event: DeviceEvent) {
+        if self.right_mouse_down && self.world.camera.follow_entity.is_none() {
             if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event {
                 self.yaw += (dx as f32) * 0.0032;
                 self.pitch = (self.pitch - (dy as f32) * 0.0032).clamp(-1.45, 1.45);
