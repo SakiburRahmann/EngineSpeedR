@@ -176,7 +176,7 @@ fn sample_shadow(shadow_pos: vec4<f32>, n_dot_l: f32, _frag_xy: vec2<f32>) -> f3
     return sum / 16.0;
 }
 
-fn eval_sky(dir: vec3<f32>) -> vec3<f32> {
+fn eval_sky(dir: vec3<f32>, include_sun: bool) -> vec3<f32> {
     let d = normalize(dir);
     let horizon_mix = pow(1.0 - clamp(d.y * 2.8, 0.0, 1.0), 1.65);
     var col = mix(globals.sky_zenith.xyz, globals.sky_horizon.xyz, horizon_mix);
@@ -184,12 +184,14 @@ fn eval_sky(dir: vec3<f32>) -> vec3<f32> {
         let g = clamp(-d.y * 4.0, 0.0, 1.0);
         col = mix(globals.sky_horizon.xyz * 0.88, globals.ambient_ground.xyz * 0.65, g);
     }
-    let l = normalize(globals.light_dir.xyz);
-    let sun_dot = max(dot(d, l), 0.0);
-    let sun_glow = pow(sun_dot, 22.0) * 0.48;
-    let sun_halo = pow(sun_dot, 160.0) * 1.1;
-    let sun_disk = smoothstep(0.9986, 0.9994, sun_dot) * 6.5;
-    col += globals.light_color.xyz * (sun_glow + sun_halo + sun_disk);
+    if (include_sun) {
+        let l = normalize(globals.light_dir.xyz);
+        let sun_dot = max(dot(d, l), 0.0);
+        let sun_glow = pow(sun_dot, 22.0) * 0.48;
+        let sun_halo = pow(sun_dot, 160.0) * 1.1;
+        let sun_disk = smoothstep(0.9986, 0.9994, sun_dot) * 6.5;
+        col += globals.light_color.xyz * (sun_glow + sun_halo + sun_disk);
+    }
     return clamp(col, vec3<f32>(0.0), vec3<f32>(16.0));
 }
 
@@ -244,7 +246,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let n_dot_l = max(dot(n_geom, l), 0.0);
     let f0 = mix(vec3<f32>(0.04), albedo, metallic);
 
-    // Directional sun + 16-tap Vogel-disk PCF soft shadows
+    // Directional sun + 9-tap tent-weighted PCF soft shadows
     let sun_rad = globals.light_color.xyz * globals.light_color.w;
     let shadow = sample_shadow(in.shadow_pos, n_dot_l, in.clip_pos.xy);
     var direct = eval_pbr_light(n_geom, v, l, sun_rad, albedo, metallic, roughness, f0) * shadow;
@@ -273,11 +275,12 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let hemi = n_geom.y * 0.5 + 0.5;
     let ambient_col = mix(globals.ambient_ground.xyz, globals.ambient_sky.xyz, hemi);
     // Analytical ground-contact AO darkens bases of pillars/walls right near y = 0
-    let contact_ao = mix(0.68, 1.0, smoothstep(-0.05, 0.95, in.world_pos.y));
+    let side_mask = clamp(1.0 - abs(n_geom.y), 0.0, 1.0);
+    let contact_ao = mix(1.0, mix(0.76, 1.0, smoothstep(-0.05, 0.85, in.world_pos.y)), side_mask);
     let sun_bounce = globals.light_color.xyz * globals.light_color.w * 0.045 * clamp(0.45 - n_geom.y * 0.55, 0.0, 1.0);
 
     let refl = reflect(-v, n_geom);
-    let sharp_refl = eval_sky(refl);
+    let sharp_refl = eval_sky(refl, false);
     let rough_refl = mix(globals.ambient_ground.xyz, globals.sky_horizon.xyz, clamp(refl.y * 0.5 + 0.5, 0.0, 1.0));
     let ibl_refl = mix(sharp_refl, rough_refl, clamp(roughness * roughness, 0.0, 0.92));
 
@@ -288,7 +291,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
 
     // Subtle atmospheric grazing rim highlight for figure-ground separation
     let rim = pow(clamp(1.0 - n_dot_v, 0.0, 1.0), 3.6) * 0.18 * (1.0 - roughness * 0.55);
-    let rim_col = mix(globals.sky_horizon.xyz, globals.light_color.xyz * 0.6, max(dot(refl, l), 0.0)) * rim;
+    let rim_col = mix(globals.sky_horizon.xyz, globals.light_color.xyz * 0.6, max(dot(refl, l), 0.0) * shadow) * rim;
 
     var color = direct + indirect_bounce + ambient_diff + ambient_spec + rim_col + emissive;
 
@@ -323,7 +326,7 @@ fn vs_sky(@builtin(vertex_index) idx: u32) -> SkyOut {
 fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
     let far_pt = globals.inv_view_proj * vec4<f32>(in.ndc, 1.0, 1.0);
     let dir = normalize(far_pt.xyz / far_pt.w - globals.camera_pos.xyz);
-    return vec4<f32>(eval_sky(dir), 1.0);
+    return vec4<f32>(eval_sky(dir, true), 1.0);
 }
 
 // --- Crisp High-Definition Glowing Energy Spark Billboards ---
