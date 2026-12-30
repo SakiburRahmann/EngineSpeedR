@@ -153,9 +153,13 @@ pub struct BenchReport {
     pub height: u32,
     pub quality: String,
     pub render_scale: f32,
+    pub lod_enabled: bool,
+    pub chaos_mode: bool,
     pub warmup_frames: u32,
     pub frames: u32,
     pub avg_ms: f64,
+    pub sim_avg_ms: f64,
+    pub render_avg_ms: f64,
     pub p50_ms: f64,
     pub p95_ms: f64,
     pub p99_ms: f64,
@@ -163,6 +167,10 @@ pub struct BenchReport {
     pub max_ms: f64,
     pub avg_fps: f64,
     pub p95_fps: f64,
+    pub p99_fps: f64,
+    pub min_fps: f64,
+    pub csm_far_rebuilds: u32,
+    pub avg_triangles: u64,
     pub mtri_per_sec: f64,
     pub stats: RenderStats,
 }
@@ -175,38 +183,70 @@ impl HeadlessContext {
         warmup_frames: u32,
         frames: u32,
     ) -> BenchReport {
+        self.benchmark_with_step(world, warmup_frames, frames, false, |_, _| {})
+    }
+
+    /// Measure real dynamic chaos frame time (`sim_ms + render_ms`, moving camera, physics, lights).
+    pub fn benchmark_with_step(
+        &mut self,
+        world: &mut EngineWorld,
+        warmup_frames: u32,
+        frames: u32,
+        chaos_mode: bool,
+        mut step_fn: impl FnMut(&mut EngineWorld, u32),
+    ) -> BenchReport {
         let frames = frames.max(1);
-        for _ in 0..warmup_frames {
+        for i in 0..warmup_frames {
+            if chaos_mode {
+                step_fn(world, i);
+            }
             self.renderer
                 .render_to_view(&self.device, &self.queue, &self.target_view, world);
         }
         self.device.poll(wgpu::Maintain::Wait);
 
-        let mut times_ms = Vec::with_capacity(frames as usize);
+        let mut total_ms = Vec::with_capacity(frames as usize);
+        let mut sim_sum = 0.0f64;
+        let mut render_sum = 0.0f64;
+        let mut tri_sum = 0u64;
+        let mut csm_far_rebuilds = 0u32;
         let mut last_stats = RenderStats::default();
-        for _ in 0..frames {
+        for i in 0..frames {
             let t0 = std::time::Instant::now();
+            if chaos_mode {
+                step_fn(world, warmup_frames + i);
+            }
+            let t_sim = std::time::Instant::now();
+            let sim_ms = if chaos_mode { t_sim.duration_since(t0).as_secs_f64() * 1000.0 } else { 0.0 };
             last_stats =
                 self.renderer
                     .render_to_view(&self.device, &self.queue, &self.target_view, world);
             self.device.poll(wgpu::Maintain::Wait);
-            times_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+            let render_ms = t_sim.elapsed().as_secs_f64() * 1000.0;
+            sim_sum += sim_ms;
+            render_sum += render_ms;
+            tri_sum += last_stats.triangles;
+            if !last_stats.csm_far_skipped {
+                csm_far_rebuilds += 1;
+            }
+            total_ms.push(sim_ms + render_ms);
         }
-        times_ms.sort_by(|a, b| a.total_cmp(b));
-        let sum: f64 = times_ms.iter().sum();
-        let avg_ms = sum / (times_ms.len() as f64);
+        total_ms.sort_by(|a, b| a.total_cmp(b));
+        let sum: f64 = total_ms.iter().sum();
+        let avg_ms = sum / (total_ms.len() as f64);
         let pct = |p: f64| -> f64 {
-            let idx = ((times_ms.len() as f64 - 1.0) * p).round().clamp(0.0, (times_ms.len() - 1) as f64) as usize;
-            times_ms[idx]
+            let idx = ((total_ms.len() as f64 - 1.0) * p).round().clamp(0.0, (total_ms.len() - 1) as f64) as usize;
+            total_ms[idx]
         };
         let p50_ms = pct(0.50);
         let p95_ms = pct(0.95);
         let p99_ms = pct(0.99);
-        let min_ms = *times_ms.first().unwrap_or(&avg_ms);
-        let max_ms = *times_ms.last().unwrap_or(&avg_ms);
-        let avg_fps = if avg_ms > 0.0001 { 1000.0 / avg_ms } else { 0.0 };
-        let p95_fps = if p95_ms > 0.0001 { 1000.0 / p95_ms } else { 0.0 };
-        let mtri_per_sec = (last_stats.triangles as f64) * avg_fps / 1_000_000.0;
+        let min_ms = *total_ms.first().unwrap_or(&avg_ms);
+        let max_ms = *total_ms.last().unwrap_or(&avg_ms);
+        let fps_of = |ms: f64| if ms > 0.0001 { 1000.0 / ms } else { 0.0 };
+        let avg_fps = fps_of(avg_ms);
+        let avg_triangles = tri_sum / (frames as u64);
+        let mtri_per_sec = (avg_triangles as f64) * avg_fps / 1_000_000.0;
         let round2 = |v: f64| (v * 100.0).round() / 100.0;
 
         BenchReport {
@@ -216,16 +256,24 @@ impl HeadlessContext {
             height: self.renderer.height,
             quality: self.renderer.quality.label().to_string(),
             render_scale: self.renderer.render_scale,
+            lod_enabled: self.renderer.lod_enabled,
+            chaos_mode,
             warmup_frames,
             frames,
             avg_ms: round2(avg_ms),
+            sim_avg_ms: round2(sim_sum / frames as f64),
+            render_avg_ms: round2(render_sum / frames as f64),
             p50_ms: round2(p50_ms),
             p95_ms: round2(p95_ms),
             p99_ms: round2(p99_ms),
             min_ms: round2(min_ms),
             max_ms: round2(max_ms),
             avg_fps: round2(avg_fps),
-            p95_fps: round2(p95_fps),
+            p95_fps: round2(fps_of(p95_ms)),
+            p99_fps: round2(fps_of(p99_ms)),
+            min_fps: round2(fps_of(max_ms)),
+            csm_far_rebuilds,
+            avg_triangles,
             mtri_per_sec: round2(mtri_per_sec),
             stats: last_stats,
         }

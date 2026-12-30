@@ -325,17 +325,17 @@ impl PhysicsWorld {
                     self.collider_to_entity.get(&c1),
                     self.collider_to_entity.get(&c2),
                 ) {
-                    let n1 = world
-                        .ecs
-                        .get::<Name>(e1)
-                        .map(|n| n.0.clone())
-                        .unwrap_or_default();
-                    let n2 = world
-                        .ecs
-                        .get::<Name>(e2)
-                        .map(|n| n.0.clone())
-                        .unwrap_or_default();
                     if world.collision_events.len() < 1024 {
+                        let n1 = world
+                            .ecs
+                            .get::<Name>(e1)
+                            .map(|n| n.0.clone())
+                            .unwrap_or_default();
+                        let n2 = world
+                            .ecs
+                            .get::<Name>(e2)
+                            .map(|n| n.0.clone())
+                            .unwrap_or_default();
                         world.collision_events.push(CollisionEvent {
                             a: n1,
                             b: n2,
@@ -354,6 +354,9 @@ impl PhysicsWorld {
             }
             if let Some(&handle) = self.entity_to_body.get(&entity) {
                 if let Some(body) = self.rigid_body_set.get(handle) {
+                    if body.is_sleeping() {
+                        continue;
+                    }
                     let pos = body.translation();
                     let rot = body.rotation();
                     let lv = body.linvel();

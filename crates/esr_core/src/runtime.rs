@@ -100,7 +100,7 @@ impl ParticleSystem {
         let cap = 2048usize;
         for _ in 0..count {
             if self.particles.len() >= cap {
-                self.particles.remove(0);
+                self.particles.swap_remove(0);
             }
             let theta = self.rand_f32() * std::f32::consts::TAU;
             let elev = (self.rand_f32() - 0.15) * std::f32::consts::PI * 0.65;

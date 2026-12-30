@@ -334,10 +334,14 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let n_dot_l = max(dot(n_geom, l), 0.0);
     let f0 = mix(vec3<f32>(0.04), albedo, metallic);
 
-    // Directional sun + 2-cascade CSM soft Poisson-disk PCF shadows
+    // Directional sun + 2-cascade CSM soft Poisson-disk PCF shadows (zero-loss skip on back faces)
     let sun_rad = globals.light_color.xyz * globals.light_color.w;
-    let shadow = sample_shadow_csm(in.world_pos, n_dot_l, in.clip_pos.xy);
-    var direct = eval_pbr_light(n_geom, v, l, sun_rad, albedo, metallic, roughness, f0) * shadow;
+    var shadow = 0.0;
+    var direct = vec3<f32>(0.0);
+    if (n_dot_l > 0.001) {
+        shadow = sample_shadow_csm(in.world_pos, n_dot_l, in.clip_pos.xy);
+        direct = eval_pbr_light(n_geom, v, l, sun_rad, albedo, metallic, roughness, f0) * shadow;
+    }
 
     // Nearest 16 dynamic Point Lights with soft spherical area-light falloff + localized GI bounce
     var indirect_bounce = vec3<f32>(0.0);
@@ -345,20 +349,26 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     for (var i = 0; i < pl_count; i++) {
         let pl = globals.point_lights[i];
         let to_pl = pl.pos_range.xyz - in.world_pos;
-        let dist = length(to_pl);
+        let dist2 = dot(to_pl, to_pl);
         let range = max(pl.pos_range.w, 0.01);
-        if (dist < range) {
-            let pl_dir = to_pl / max(dist, 0.001);
+        if (dist2 < range * range) {
+            let dist = sqrt(max(dist2, 1e-6));
+            let pl_dir = to_pl / dist;
+            let pl_ndotl = dot(n_geom, pl_dir);
             let norm_d = dist / range;
             let w = clamp(1.0 - norm_d * norm_d * norm_d * norm_d, 0.0, 1.0);
             let window = w * w;
-            let atten = window / (dist * dist * 0.18 + 0.72);
+            let atten = window / (dist2 * 0.18 + 0.72);
             let rad = pl.color_intensity.xyz * pl.color_intensity.w * atten;
-            direct += eval_pbr_light(n_geom, v, pl_dir, rad, albedo, metallic, roughness, f0);
-            let wrap = clamp((dot(n_geom, pl_dir) + 0.35) / 1.35, 0.0, 1.0);
-            let near_falloff = clamp(1.0 - norm_d, 0.0, 1.0);
-            let lift_albedo = max(albedo, vec3<f32>(0.06));
-            indirect_bounce += rad * lift_albedo * (1.0 - metallic * 0.5) * (wrap * wrap) * near_falloff * 0.24;
+            if (pl_ndotl > 0.0) {
+                direct += eval_pbr_light(n_geom, v, pl_dir, rad, albedo, metallic, roughness, f0);
+            }
+            let wrap = clamp((pl_ndotl + 0.35) / 1.35, 0.0, 1.0);
+            if (wrap > 0.0) {
+                let near_falloff = clamp(1.0 - norm_d, 0.0, 1.0);
+                let lift_albedo = max(albedo, vec3<f32>(0.06));
+                indirect_bounce += rad * lift_albedo * (1.0 - metallic * 0.5) * (wrap * wrap) * near_falloff * 0.24;
+            }
         }
     }
 

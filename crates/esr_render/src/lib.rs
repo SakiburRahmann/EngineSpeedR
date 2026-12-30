@@ -232,12 +232,13 @@ struct DrawBatch {
     count: u32,
 }
 
+#[inline]
 fn srgb_to_linear_channel(c: f32) -> f32 {
     let c = c.clamp(0.0, 1.0);
     if c <= 0.04045 {
-        c / 12.92
+        c * (1.0 / 12.92)
     } else {
-        ((c + 0.055) / 1.055).powf(2.4)
+        c * (c * (c * 0.305_306 + 0.682_171_1) + 0.012_522_9)
     }
 }
 
@@ -269,6 +270,25 @@ fn sphere_in_frustum(planes: &[Vec4; 6], center: Vec3, radius: f32) -> bool {
     true
 }
 
+/// Exact analytical normal matrix for TRS transforms (no 4x4 matrix inverse!).
+#[inline]
+fn fast_normal_matrix(tf: &Transform, shape_scale: Vec3) -> Mat4 {
+    let s = tf.scale * shape_scale;
+    let rot = Mat4::from_quat(tf.rotation);
+    let inv_s = Vec3::new(
+        if s.x.abs() > 1e-5 { 1.0 / s.x } else { 0.0 },
+        if s.y.abs() > 1e-5 { 1.0 / s.y } else { 0.0 },
+        if s.z.abs() > 1e-5 { 1.0 / s.z } else { 0.0 },
+    );
+    Mat4::from_cols(
+        rot.x_axis * inv_s.x,
+        rot.y_axis * inv_s.y,
+        rot.z_axis * inv_s.z,
+        Vec4::W,
+    )
+}
+
+#[cfg(test)]
 fn safe_normal_matrix(model: Mat4) -> Mat4 {
     if model.determinant().abs() > 1e-8 {
         model.inverse().transpose()
@@ -287,7 +307,7 @@ fn pack_instanced_batches<T: Copy>(
     if tagged.is_empty() {
         return;
     }
-    tagged.sort_by_key(|(mesh_id, _)| *mesh_id);
+    tagged.sort_unstable_by_key(|(mesh_id, _)| *mesh_id);
     let mut i = 0;
     while i < tagged.len() {
         let mesh_id = tagged[i].0;
@@ -344,6 +364,7 @@ pub struct Renderer {
     pub width: u32,
     pub height: u32,
     pub render_scale: f32,
+    pub lod_enabled: bool,
     internal_w: u32,
     internal_h: u32,
     pub color_format: wgpu::TextureFormat,
@@ -1010,6 +1031,7 @@ impl Renderer {
             width,
             height,
             render_scale: 1.0,
+            lod_enabled: true,
             internal_w: width,
             internal_h: height,
             color_format,
@@ -1439,8 +1461,9 @@ impl Renderer {
         self.scratch_c0.clear();
         self.scratch_c1.clear();
         let mut culled = 0usize;
-        let near_r = csm.near_extent * 1.9;
-        let far_r = csm.far_extent * 1.65;
+        // Exact light-space orthographic frustum planes for BOTH cascades (zero visual loss!)
+        let c0_frustum = extract_frustum_planes(csm.near);
+        let c1_frustum = extract_frustum_planes(self.last_far_vp);
 
         {
             let mut q = world.ecs.query::<(&Transform, &MeshShape, Option<&Material>, Option<&PointLight>)>();
@@ -1468,9 +1491,8 @@ impl Renderer {
                 };
                 let skip_shadow = shape_skip_shadow || !mat_casts_shadow;
                 let in_camera = bound_r >= 25.0 || sphere_in_frustum(&frustum, tf.position, bound_r);
-                let dist_focus = tf.position.distance(cam_target);
-                let in_c0 = !skip_shadow && dist_focus <= near_r + bound_r;
-                let in_c1 = update_c1 && !skip_shadow && dist_focus <= far_r + bound_r;
+                let in_c0 = !skip_shadow && sphere_in_frustum(&c0_frustum, tf.position, bound_r);
+                let in_c1 = update_c1 && !skip_shadow && sphere_in_frustum(&c1_frustum, tf.position, bound_r);
 
                 if !in_camera {
                     culled += 1;
@@ -1481,7 +1503,7 @@ impl Renderer {
 
                 let cam_dist = tf.position.distance(cam_pos);
                 let fov_rad = world.camera.fov_deg.to_radians();
-                let lod = select_mesh_lod(cam_dist, bound_r, fov_rad);
+                let lod = if self.lod_enabled { select_mesh_lod(cam_dist, bound_r, fov_rad) } else { 0 };
                 let (main_mesh_id, c0_mesh_id, c1_mesh_id) = match shape {
                     MeshShape::Box { .. } => (MESH_BOX, MESH_BOX, MESH_BOX),
                     MeshShape::Sphere { .. } => {
@@ -1490,7 +1512,7 @@ impl Renderer {
                             1 => MESH_SPHERE_LOD1,
                             _ => MESH_SPHERE_LOD2,
                         };
-                        (m, MESH_SPHERE_LOD1, MESH_SPHERE_LOD2)
+                        if self.lod_enabled { (m, MESH_SPHERE_LOD1, MESH_SPHERE_LOD2) } else { (MESH_SPHERE_LOD0, MESH_SPHERE_LOD0, MESH_SPHERE_LOD0) }
                     }
                     MeshShape::Cylinder { .. } => {
                         let m = match lod {
@@ -1498,18 +1520,18 @@ impl Renderer {
                             1 => MESH_CYL_LOD1,
                             _ => MESH_CYL_LOD2,
                         };
-                        (m, MESH_CYL_LOD1, MESH_CYL_LOD2)
+                        if self.lod_enabled { (m, MESH_CYL_LOD1, MESH_CYL_LOD2) } else { (MESH_CYL_LOD0, MESH_CYL_LOD0, MESH_CYL_LOD0) }
                     }
                     MeshShape::Plane { .. } => (MESH_PLANE, MESH_PLANE, MESH_PLANE),
                     MeshShape::Gltf { path } => {
                         let slot = self.intern_gltf_slot(path);
                         let base = FIRST_GLTF_MESH_ID + slot * 3;
-                        (base + lod as u32, base + 1, base + 2)
+                        if self.lod_enabled { (base + lod as u32, base + 1, base + 2) } else { (base, base, base) }
                     }
                 };
 
                 let model = tf.matrix() * Mat4::from_scale(s);
-                let normal_mat = safe_normal_matrix(model);
+                let normal_mat = fast_normal_matrix(tf, s);
                 let default_mat = Material::default();
                 let mat = mat_opt.unwrap_or(&default_mat);
                 let bc = srgb3_to_linear(mat.color);
@@ -2092,5 +2114,22 @@ mod tests {
         assert_eq!(select_mesh_lod(4.0, 1.0, fov), 0);
         assert_eq!(select_mesh_lod(25.0, 1.0, fov), 1);
         assert_eq!(select_mesh_lod(90.0, 1.0, fov), 2);
+    }
+
+    #[test]
+    fn fast_normal_matrix_matches_inverse_transpose() {
+        let tf = Transform {
+            position: Vec3::new(3.0, -2.0, 5.0),
+            rotation: glam::Quat::from_euler(glam::EulerRot::YXZ, 0.7, -0.4, 0.25),
+            scale: Vec3::new(1.5, 0.4, 2.8),
+        };
+        let shape_s = Vec3::new(0.8, 1.2, 0.6);
+        let model = tf.matrix() * Mat4::from_scale(shape_s);
+        let a = fast_normal_matrix(&tf, shape_s);
+        let b = safe_normal_matrix(model);
+        for c in 0..3 {
+            let diff = (a.col(c).truncate() - b.col(c).truncate()).length();
+            assert!(diff < 1e-4, "col {c} mismatch: {diff}");
+        }
     }
 }

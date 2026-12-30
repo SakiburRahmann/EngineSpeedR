@@ -113,6 +113,10 @@ enum Command {
         quality: Option<String>,
         #[arg(long, default_value_t = 1.0)]
         scale: f32,
+        #[arg(long, default_value_t = false)]
+        chaos: bool,
+        #[arg(long, default_value_t = false)]
+        no_lod: bool,
     },
     /// Start built-in native JSON-RPC 2.0 server over stdio for AI agents
     Serve { scene: PathBuf },
@@ -294,27 +298,59 @@ fn main() -> Result<()> {
                 }))?
             );
         }
-        Command::Bench { scene, width, height, warmup, frames, ticks, quality, scale } => {
+        Command::Bench { scene, width, height, warmup, frames, ticks, quality, scale, chaos, no_lod } => {
             let mut world = EngineWorld::load_scene(&scene)?;
             let q = match quality.as_deref() {
                 Some(s) => QualityPreset::parse(s)?,
                 None => world.environment.quality,
             };
             world.environment.quality = q;
-            if ticks > 0 {
-                let mut phys = PhysicsWorld::from_engine_world(&mut world);
-                let sp = world.metadata.script.as_deref().map(|s| ScriptRuntime::resolve_script_path(&scene, s));
-                let mut sc = ScriptRuntime::new(sp)?;
-                for _ in 0..ticks {
-                    sc.run_tick(&mut world, &mut phys);
-                    phys.step(&mut world);
-                    world.audio_queue.clear();
-                    world.input.end_frame();
-                }
+            let mut phys = PhysicsWorld::from_engine_world(&mut world);
+            let sp = world.metadata.script.as_deref().map(|s| ScriptRuntime::resolve_script_path(&scene, s));
+            let mut sc = ScriptRuntime::new(sp)?;
+            for _ in 0..ticks {
+                sc.run_tick(&mut world, &mut phys);
+                phys.step(&mut world);
+                world.audio_queue.clear();
+                world.input.end_frame();
             }
+            let base_cam_pos = glam::Vec3::from_array(world.camera.position);
+            let base_cam_tgt = glam::Vec3::from_array(world.camera.target);
+            let base_radius = (base_cam_pos - base_cam_tgt).length().max(10.0);
+            let base_height = base_cam_pos.y;
             let mut ctx = HeadlessContext::new(width, height, q)?;
             ctx.renderer.set_render_scale(&ctx.device, scale);
-            let report = ctx.benchmark(&mut world, warmup, frames);
+            ctx.renderer.lod_enabled = !no_lod;
+            let report = ctx.benchmark_with_step(&mut world, warmup, frames, chaos, |w, f_idx| {
+                // Fast orbiting/swooping camera forces frustum, Early-Z & CSM cascade churn every frame
+                let t = (f_idx as f32) * 0.095;
+                let orbit_r = base_radius * (0.78 + 0.25 * (t * 0.65).sin());
+                w.camera.position = [
+                    base_cam_tgt.x + t.cos() * orbit_r,
+                    base_height + (t * 1.3).sin() * 3.5,
+                    base_cam_tgt.z + t.sin() * orbit_r,
+                ];
+                w.camera.target = [
+                    base_cam_tgt.x + (t * 0.8).sin() * 4.5,
+                    base_cam_tgt.y + (t * 0.5).cos() * 1.2,
+                    base_cam_tgt.z + (t * 0.8).cos() * 4.5,
+                ];
+                // Periodic explosive particle burst + upward impulse keeps physics chaotic
+                if f_idx % 12 == 0 {
+                    let bx = (t * 1.7).sin() * 10.0;
+                    let bz = (t * 1.3).cos() * 10.0;
+                    w.particles.burst([bx, 1.5, bz], 48, [1.0, 0.55, 0.15], 10.0, 0.30, 1.4, 0.4);
+                }
+                w.particles.step(1.0 / 60.0);
+                // Rotate sun slightly so shadows move continuously
+                let sun_a = 0.45 + (t * 0.18).sin() * 0.22;
+                w.light.direction = [-sun_a.cos() * 0.65, -0.72, -sun_a.sin() * 0.65];
+                sc.run_tick(w, &mut phys);
+                phys.step(w);
+                w.collision_events.clear();
+                w.audio_queue.clear();
+                w.input.end_frame();
+            });
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
         Command::Serve { scene } => {
