@@ -6,7 +6,7 @@ use bytemuck::{Pod, Zeroable};
 use esr_core::{EngineWorld, HudState, Material, MeshShape, PointLight, QualityPreset, Transform};
 use glam::{Mat4, Vec3, Vec4};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use wgpu::util::DeviceExt;
 
@@ -87,6 +87,7 @@ struct ParticleInstance {
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct HudVert {
     pos: [f32; 2],
+    uv: [f32; 2],
     color: [f32; 4],
 }
 
@@ -142,6 +143,8 @@ struct DrawItem {
     mesh: MeshRef,
     uniform: ObjectUniform,
     skip_shadow: bool,
+    in_camera: bool,
+    in_shadow_range: bool,
 }
 
 /// Extract 6 normalized frustum planes (Gribb-Hartmann) from view_proj.
@@ -172,6 +175,42 @@ fn sphere_in_frustum(planes: &[Vec4; 6], center: Vec3, radius: f32) -> bool {
         }
     }
     true
+}
+
+fn compute_shadow_matrix(to_light: Vec3, focus: Vec3, extent: f32, shadow_size: u32) -> Mat4 {
+    let dir = to_light.normalize_or(Vec3::new(0.4, 0.85, 0.35).normalize());
+    let up = if dir.y.abs() > 0.96 { Vec3::Z } else { Vec3::Y };
+    let dist = extent * 2.2;
+    let eye = focus + dir * dist;
+    let view = Mat4::look_at_rh(eye, focus, up);
+    let mut proj = Mat4::orthographic_rh(-extent, extent, -extent, extent, 1.0, dist * 2.4);
+
+    // Snap world origin to exact shadow-map texels to prevent edge swimming as the camera moves.
+    let origin_ndc = (proj * view).transform_point3(Vec3::ZERO);
+    let half_res = (shadow_size.max(1) as f32) * 0.5;
+    let tx = origin_ndc.x * half_res;
+    let ty = origin_ndc.y * half_res;
+    if tx.is_finite() && ty.is_finite() {
+        proj.w_axis.x += (tx.round() - tx) / half_res;
+        proj.w_axis.y += (ty.round() - ty) / half_res;
+    }
+    proj * view
+}
+
+fn safe_normal_matrix(model: Mat4) -> Mat4 {
+    if model.determinant().abs() > 1e-8 {
+        model.inverse().transpose()
+    } else {
+        Mat4::IDENTITY
+    }
+}
+
+fn is_flat_floor_box(size: [f32; 3], entity_scale: Vec3) -> bool {
+    let sx = (size[0] * entity_scale.x).abs();
+    let sy = (size[1] * entity_scale.y).abs();
+    let sz = (size[2] * entity_scale.z).abs();
+    let horiz = sx.max(sz);
+    horiz > 16.0 && sy <= 1.2 && sy / horiz < 0.08
 }
 
 pub fn default_backends() -> wgpu::Backends {
@@ -244,11 +283,14 @@ pub struct Renderer {
     cylinder_mesh: GpuMesh,
     plane_mesh: GpuMesh,
     gltf_cache: HashMap<String, GpuMesh>,
+    failed_gltf: HashSet<String>,
 
     particle_quad_vb: wgpu::Buffer,
     particle_inst_buf: wgpu::Buffer,
     particle_cap: usize,
 
+    _hud_atlas_tex: wgpu::Texture,
+    hud_bg: wgpu::BindGroup,
     hud_vb: wgpu::Buffer,
     hud_cap: usize,
 
@@ -261,6 +303,7 @@ const AA_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 impl Renderer {
     pub fn new(
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         adapter_info: &wgpu::AdapterInfo,
         color_format: wgpu::TextureFormat,
         width: u32,
@@ -442,9 +485,53 @@ impl Renderer {
             bind_group_layouts: &[&post_bgl],
             push_constant_ranges: &[],
         });
+        let hud_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("esr_hud_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let (hud_atlas_tex, hud_atlas_view) = create_hud_font_atlas(device, queue);
+        let hud_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("esr_hud_sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
+            ..Default::default()
+        });
+        let hud_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("esr_hud_bg"),
+            layout: &hud_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&hud_atlas_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&hud_sampler),
+                },
+            ],
+        });
         let hud_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("esr_hud_layout"),
-            bind_group_layouts: &[],
+            bind_group_layouts: &[&hud_bgl],
             push_constant_ranges: &[],
         });
 
@@ -643,6 +730,11 @@ impl Renderer {
                         wgpu::VertexAttribute {
                             offset: 8,
                             shader_location: 1,
+                            format: wgpu::VertexFormat::Float32x2,
+                        },
+                        wgpu::VertexAttribute {
+                            offset: 16,
+                            shader_location: 2,
                             format: wgpu::VertexFormat::Float32x4,
                         },
                     ],
@@ -713,7 +805,7 @@ impl Renderer {
             mapped_at_creation: false,
         });
 
-        let hud_cap = 16384;
+        let hud_cap = 8192;
         let hud_vb = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("esr_hud_vb"),
             size: (hud_cap * std::mem::size_of::<HudVert>()) as u64,
@@ -773,9 +865,12 @@ impl Renderer {
             cylinder_mesh: GpuMesh::upload(device, &build_unit_cylinder(44)),
             plane_mesh: GpuMesh::upload(device, &build_unit_plane()),
             gltf_cache: HashMap::new(),
+            failed_gltf: HashSet::new(),
             particle_quad_vb,
             particle_inst_buf,
             particle_cap,
+            _hud_atlas_tex: hud_atlas_tex,
+            hud_bg,
             hud_vb,
             hud_cap,
             obj_pool: Vec::new(),
@@ -845,11 +940,23 @@ impl Renderer {
         }
     }
 
+    pub fn reset_scene_caches(&mut self) {
+        self.gltf_cache.clear();
+        self.failed_gltf.clear();
+    }
+
     fn get_or_load_gltf(&mut self, device: &wgpu::Device, path: &str) {
-        if !self.gltf_cache.contains_key(path) {
-            if let Ok(mesh) = load_gltf_mesh(path) {
+        if self.gltf_cache.contains_key(path) || self.failed_gltf.contains(path) {
+            return;
+        }
+        match load_gltf_mesh(path) {
+            Ok(mesh) => {
                 let gpu = GpuMesh::upload(device, &mesh);
                 self.gltf_cache.insert(path.to_string(), gpu);
+            }
+            Err(err) => {
+                eprintln!("[speedr] Skipping broken glTF asset '{path}': {err}");
+                self.failed_gltf.insert(path.to_string());
             }
         }
     }
@@ -884,31 +991,36 @@ impl Renderer {
         let frustum = extract_frustum_planes(view_proj);
 
         let to_light = (-Vec3::from_array(world.light.direction)).normalize_or(Vec3::new(0.4, 0.85, 0.35).normalize());
-        let shadow_eye = to_light * 36.0;
-        let light_view = Mat4::look_at_rh(shadow_eye, Vec3::ZERO, Vec3::Y);
-        let extent = 24.0;
-        let light_proj = Mat4::orthographic_rh(-extent, extent, -extent, extent, 1.0, 90.0);
-        let light_view_proj = light_proj * light_view;
+        let shadow_extent = 30.0;
+        let light_view_proj = compute_shadow_matrix(to_light, cam_target, shadow_extent, self.shadow_size);
 
-        // Collect up to 16 active dynamic PointLights
+        // Select nearest 16 active dynamic PointLights to the camera
+        let mut pl_candidates: Vec<(f32, PointLightGpu)> = Vec::new();
+        {
+            let mut lq = world.ecs.query::<(&Transform, &PointLight)>();
+            for (tf, pl) in lq.iter(&world.ecs) {
+                if pl.intensity <= 0.0 || pl.range <= 0.05 {
+                    continue;
+                }
+                let dist_sq = tf.position.distance_squared(cam_pos);
+                let lc = srgb3_to_linear(pl.color);
+                pl_candidates.push((
+                    dist_sq,
+                    PointLightGpu {
+                        pos_range: [tf.position.x, tf.position.y, tf.position.z, pl.range.max(0.5)],
+                        color_intensity: [lc[0], lc[1], lc[2], pl.intensity.max(0.0)],
+                    },
+                ));
+            }
+        }
+        pl_candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
         let mut pl_gpu = [PointLightGpu {
             pos_range: [0.0; 4],
             color_intensity: [0.0; 4],
         }; 16];
-        let mut pl_count = 0usize;
-        {
-            let mut lq = world.ecs.query::<(&Transform, &PointLight)>();
-            for (tf, pl) in lq.iter(&world.ecs) {
-                if pl_count >= 16 {
-                    break;
-                }
-                let lc = srgb3_to_linear(pl.color);
-                pl_gpu[pl_count] = PointLightGpu {
-                    pos_range: [tf.position.x, tf.position.y, tf.position.z, pl.range.max(0.5)],
-                    color_intensity: [lc[0], lc[1], lc[2], pl.intensity.max(0.0)],
-                };
-                pl_count += 1;
-            }
+        let pl_count = pl_candidates.len().min(16);
+        for (i, (_, gpu)) in pl_candidates.into_iter().take(16).enumerate() {
+            pl_gpu[i] = gpu;
         }
 
         let lc = srgb3_to_linear(world.light.color);
@@ -944,13 +1056,9 @@ impl Renderer {
             let mut q = world.ecs.query::<(&Transform, &MeshShape, Option<&Material>, Option<&PointLight>)>();
             for (tf, shape, mat_opt, light_opt) in q.iter(&world.ecs) {
                 let s = shape_scale(shape);
-                let bound_r = (tf.scale * s).max_element() * 1.15 + 1.0;
-                if bound_r < 25.0 && !sphere_in_frustum(&frustum, tf.position, bound_r) {
-                    culled += 1;
-                    continue;
-                }
+                let bound_r = (tf.scale * s).abs().max_element() * 1.15 + 1.0;
                 let (mesh, shape_skip_shadow) = match shape {
-                    MeshShape::Box { size } => (MeshRef::Builtin(0), size[0] > 20.0),
+                    MeshShape::Box { size } => (MeshRef::Builtin(0), is_flat_floor_box(*size, tf.scale)),
                     MeshShape::Sphere { .. } => (MeshRef::Builtin(1), false),
                     MeshShape::Cylinder { .. } => (MeshRef::Builtin(2), false),
                     MeshShape::Plane { .. } => (MeshRef::Builtin(3), true),
@@ -965,14 +1073,26 @@ impl Renderer {
                     || mat.emissive_strength >= 2.0;
                 let casts_shadow = mat.cast_shadow.unwrap_or(!is_emissive_light_source);
                 let skip_shadow = shape_skip_shadow || !casts_shadow;
+
+                let in_camera = bound_r >= 25.0 || sphere_in_frustum(&frustum, tf.position, bound_r);
+                let in_shadow_range = !skip_shadow && tf.position.distance(cam_target) <= shadow_extent * 1.8 + bound_r;
+                if !in_camera {
+                    culled += 1;
+                    if !in_shadow_range {
+                        continue;
+                    }
+                }
+
                 let model = tf.matrix() * Mat4::from_scale(s);
-                let normal_mat = model.inverse().transpose();
+                let normal_mat = safe_normal_matrix(model);
                 let bc = srgb3_to_linear(mat.color);
                 let em = srgb3_to_linear(mat.emissive);
                 let cc = srgb3_to_linear(mat.checker_color);
                 items.push(DrawItem {
                     mesh,
                     skip_shadow,
+                    in_camera,
+                    in_shadow_range,
                     uniform: ObjectUniform {
                         model: model.to_cols_array_2d(),
                         normal_mat: normal_mat.to_cols_array_2d(),
@@ -1029,7 +1149,7 @@ impl Renderer {
             rp.set_pipeline(&self.shadow_pipeline);
             rp.set_bind_group(0, &self.shadow_global_bg, &[]);
             for (i, item) in items.iter().enumerate() {
-                if item.skip_shadow {
+                if item.skip_shadow || !item.in_shadow_range {
                     continue;
                 }
                 if let Some(mesh) = self.resolve_mesh(&item.mesh) {
@@ -1065,6 +1185,9 @@ impl Renderer {
             rp.set_pipeline(&self.main_pipeline);
             rp.set_bind_group(0, &self.global_bg, &[]);
             for (i, item) in items.iter().enumerate() {
+                if !item.in_camera {
+                    continue;
+                }
                 if let Some(mesh) = self.resolve_mesh(&item.mesh) {
                     rp.set_bind_group(1, &self.obj_pool[i].1, &[]);
                     rp.set_vertex_buffer(0, mesh.vb.slice(..));
@@ -1160,6 +1283,7 @@ impl Renderer {
 
             if hud_count > 0 {
                 rp.set_pipeline(&self.hud_pipeline);
+                rp.set_bind_group(0, &self.hud_bg, &[]);
                 rp.set_vertex_buffer(0, self.hud_vb.slice(..));
                 rp.draw(0..hud_count as u32, 0..1);
             }
@@ -1178,19 +1302,99 @@ impl Renderer {
     }
 }
 
+const ATLAS_W: u32 = 128;
+const ATLAS_H: u32 = 64;
+const ATLAS_CELL: u32 = 8;
+const ATLAS_COLS: u32 = ATLAS_W / ATLAS_CELL;
+const SOLID_UV: [f32; 2] = [4.0 / ATLAS_W as f32, 60.0 / ATLAS_H as f32];
+
+fn create_hud_font_atlas(device: &wgpu::Device, queue: &wgpu::Queue) -> (wgpu::Texture, wgpu::TextureView) {
+    let mut pixels = vec![0u8; (ATLAS_W * ATLAS_H) as usize];
+    for code in 32u8..=95u8 {
+        let idx = (code - 32) as u32;
+        let col = idx % ATLAS_COLS;
+        let row = idx / ATLAS_COLS;
+        let ox = col * ATLAS_CELL;
+        let oy = row * ATLAS_CELL;
+        let glyph = glyph_5x7(code as char);
+        for (ry, row_bits) in glyph.iter().enumerate() {
+            for cx in 0..5u32 {
+                if (row_bits >> (4 - cx)) & 1 == 1 {
+                    let px = ox + cx;
+                    let py = oy + ry as u32;
+                    pixels[(py * ATLAS_W + px) as usize] = 255;
+                }
+            }
+        }
+    }
+    // Solid white 8x8 block at cell (0, 7) for bars, backdrops, and crosshair with zero branching.
+    for dy in 0..ATLAS_CELL {
+        for dx in 0..ATLAS_CELL {
+            let py = 7 * ATLAS_CELL + dy;
+            pixels[(py * ATLAS_W + dx) as usize] = 255;
+        }
+    }
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("esr_hud_font_atlas"),
+        size: wgpu::Extent3d { width: ATLAS_W, height: ATLAS_H, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::R8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &pixels,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(ATLAS_W),
+            rows_per_image: Some(ATLAS_H),
+        },
+        wgpu::Extent3d { width: ATLAS_W, height: ATLAS_H, depth_or_array_layers: 1 },
+    );
+    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+    (tex, view)
+}
+
+fn glyph_uv_rect(ch: char) -> (f32, f32, f32, f32) {
+    let up = ch.to_ascii_uppercase();
+    let code = if (32..=95).contains(&(up as u32)) { up as u32 } else { b' ' as u32 };
+    let idx = code - 32;
+    let col = idx % ATLAS_COLS;
+    let row = idx / ATLAS_COLS;
+    let x0 = (col * ATLAS_CELL) as f32;
+    let y0 = (row * ATLAS_CELL) as f32;
+    (
+        x0 / ATLAS_W as f32,
+        y0 / ATLAS_H as f32,
+        (x0 + 5.0) / ATLAS_W as f32,
+        (y0 + 7.0) / ATLAS_H as f32,
+    )
+}
+
 fn build_hud_vertices(hud: &HudState, width: f32, height: f32) -> Vec<HudVert> {
-    let mut verts = Vec::with_capacity(512);
-    let push_rect = |verts: &mut Vec<HudVert>, x_px: f32, y_px: f32, w_px: f32, h_px: f32, color: [f32; 4]| {
+    let mut verts = Vec::with_capacity(256);
+    let push_quad = |verts: &mut Vec<HudVert>, x_px: f32, y_px: f32, w_px: f32, h_px: f32, u0: f32, v0: f32, u1: f32, v1: f32, color: [f32; 4]| {
         let x0 = (x_px / width) * 2.0 - 1.0;
         let x1 = ((x_px + w_px) / width) * 2.0 - 1.0;
         let y0 = 1.0 - (y_px / height) * 2.0;
         let y1 = 1.0 - ((y_px + h_px) / height) * 2.0;
-        verts.push(HudVert { pos: [x0, y0], color });
-        verts.push(HudVert { pos: [x1, y0], color });
-        verts.push(HudVert { pos: [x1, y1], color });
-        verts.push(HudVert { pos: [x0, y0], color });
-        verts.push(HudVert { pos: [x1, y1], color });
-        verts.push(HudVert { pos: [x0, y1], color });
+        verts.push(HudVert { pos: [x0, y0], uv: [u0, v0], color });
+        verts.push(HudVert { pos: [x1, y0], uv: [u1, v0], color });
+        verts.push(HudVert { pos: [x1, y1], uv: [u1, v1], color });
+        verts.push(HudVert { pos: [x0, y0], uv: [u0, v0], color });
+        verts.push(HudVert { pos: [x1, y1], uv: [u1, v1], color });
+        verts.push(HudVert { pos: [x0, y1], uv: [u0, v1], color });
+    };
+    let push_rect = |verts: &mut Vec<HudVert>, x_px: f32, y_px: f32, w_px: f32, h_px: f32, color: [f32; 4]| {
+        push_quad(verts, x_px, y_px, w_px, h_px, SOLID_UV[0], SOLID_UV[1], SOLID_UV[0], SOLID_UV[1], color);
     };
 
     for bar in &hud.bars {
@@ -1206,22 +1410,20 @@ fn build_hud_vertices(hud: &HudState, width: f32, height: f32) -> Vec<HudVert> {
     for item in &hud.texts {
         let px_size = (item.scale * 3.0).max(2.0);
         let char_w = 6.0 * px_size;
-        let text_w = (item.text.chars().count() as f32) * char_w;
+        let glyph_w = 5.0 * px_size;
         let text_h = 7.0 * px_size;
+        let text_w = (item.text.chars().count() as f32) * char_w;
         let ox = item.x * width;
         let oy = item.y * height;
-        // Clean dark pill backdrop for crisp legibility over any 3D scene
+        // Clean dark backdrop for crisp legibility over any 3D scene
         push_rect(&mut verts, ox - 8.0, oy - 6.0, text_w + 14.0, text_h + 12.0, [0.02, 0.04, 0.09, 0.62]);
         for (ci, ch) in item.text.chars().enumerate() {
-            let glyph = glyph_5x7(ch);
-            let gx = ox + (ci as f32) * char_w;
-            for (ry, row_bits) in glyph.iter().enumerate() {
-                for cx in 0..5 {
-                    if (row_bits >> (4 - cx)) & 1 == 1 {
-                        push_rect(&mut verts, gx + (cx as f32) * px_size, oy + (ry as f32) * px_size, px_size, px_size, item.color);
-                    }
-                }
+            if ch == ' ' {
+                continue;
             }
+            let (u0, v0, u1, v1) = glyph_uv_rect(ch);
+            let gx = ox + (ci as f32) * char_w;
+            push_quad(&mut verts, gx, oy, glyph_w, text_h, u0, v0, u1, v1, item.color);
         }
     }
 
@@ -1430,7 +1632,7 @@ impl HeadlessContext {
         .context("Failed to create GPU device")?;
 
         let format = wgpu::TextureFormat::Rgba8UnormSrgb;
-        let renderer = Renderer::new(&device, &adapter_info, format, width, height, quality);
+        let renderer = Renderer::new(&device, &queue, &adapter_info, format, width, height, quality);
         let target_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("esr_headless_target"),
             size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
@@ -1513,5 +1715,43 @@ impl HeadlessContext {
         image::save_buffer(out_path, &pixels, w, h, image::ColorType::Rgba8)
             .with_context(|| format!("Failed to save screenshot '{}'", out_path.display()))?;
         Ok(stats)
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shadow_matrix_is_finite_for_zenith_sun() {
+        let m = compute_shadow_matrix(Vec3::Y, Vec3::new(10.0, 0.0, -5.0), 30.0, 1024);
+        assert!(m.is_finite());
+        let m2 = compute_shadow_matrix(Vec3::NEG_Y, Vec3::ZERO, 30.0, 2048);
+        assert!(m2.is_finite());
+    }
+
+    #[test]
+    fn safe_normal_matrix_guards_singular_scale() {
+        let singular = Mat4::from_scale(Vec3::new(1.0, 0.0, 1.0));
+        let n = safe_normal_matrix(singular);
+        assert!(n.is_finite());
+        assert_eq!(n, Mat4::IDENTITY);
+    }
+
+    #[test]
+    fn tall_wide_walls_cast_shadows_while_floors_skip() {
+        assert!(is_flat_floor_box([40.0, 0.5, 40.0], Vec3::ONE));
+        assert!(!is_flat_floor_box([30.0, 8.0, 1.0], Vec3::ONE));
+        assert!(!is_flat_floor_box([4.0, 0.5, 4.0], Vec3::ONE));
+    }
+
+    #[test]
+    fn hud_atlas_emits_one_quad_per_character() {
+        let mut hud = HudState::default();
+        hud.set_text("score", "ABCD".to_string(), 0.02, 0.02, 1.0, [1.0, 1.0, 1.0, 1.0]);
+        let verts = build_hud_vertices(&hud, 1280.0, 720.0);
+        // 1 backdrop quad + 4 glyph quads = 5 quads = 30 vertices (was ~1000 verts!)
+        assert_eq!(verts.len(), 30);
     }
 }

@@ -130,7 +130,7 @@ fn dispatch(
             }
             let name = def.name.clone();
             world.spawn_def(def);
-            physics.sync_from_ecs(world);
+            physics.sync_incremental(world);
             Ok(json!({ "spawned": name, "state_hash": world.state_hash() }))
         }
         "world.spawn_particles" => {
@@ -174,7 +174,7 @@ fn dispatch(
         "world.delete" => {
             let name = params.get("name").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("Missing 'name'"))?;
             let removed = world.delete_entity_by_name(name);
-            if removed { physics.sync_from_ecs(world); }
+            if removed { physics.sync_incremental(world); }
             Ok(json!({ "deleted": removed, "name": name }))
         }
         "world.apply_impulse" => {
@@ -239,6 +239,9 @@ fn dispatch(
             *physics = PhysicsWorld::from_engine_world(world);
             let sp = world.metadata.script.as_deref().map(|s| ScriptRuntime::resolve_script_path(scene_path, s));
             *scripts = ScriptRuntime::new(sp)?;
+            if let Some(h) = headless.as_mut() {
+                h.renderer.reset_scene_caches();
+            }
             Ok(json!({ "reset": true, "state_hash": world.state_hash() }))
         }
         other => Err(anyhow!("Unknown method '{other}'")),

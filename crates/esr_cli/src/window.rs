@@ -73,6 +73,7 @@ struct LiveApp {
     keys: HashSet<KeyCode>,
     mouse_down: bool,
     cursor_captured: bool,
+    focused: bool,
 
     last_frame: Instant,
     accumulator: f32,
@@ -123,6 +124,7 @@ impl LiveApp {
             keys: HashSet::new(),
             mouse_down: false,
             cursor_captured: false,
+            focused: true,
             last_frame: Instant::now(),
             accumulator: 0.0,
             fps_timer: Instant::now(),
@@ -172,6 +174,9 @@ impl LiveApp {
                     .normalize_or_zero();
                 self.pitch = dir.y.clamp(-0.99, 0.99).asin();
                 self.yaw = dir.z.atan2(dir.x);
+                if let Some(gpu) = &mut self.gpu {
+                    gpu.renderer.reset_scene_caches();
+                }
                 self.title_base = format!("EngineSpeedR — {}", self.world.metadata.name);
                 self.scene_mtime = std::fs::metadata(&self.scene_path)
                     .and_then(|m| m.modified())
@@ -285,7 +290,7 @@ impl ApplicationHandler for LiveApp {
         };
         surface.configure(&device, &config);
 
-        let renderer = Renderer::new(&device, &adapter_info, format, config.width, config.height, self.quality);
+        let renderer = Renderer::new(&device, &queue, &adapter_info, format, config.width, config.height, self.quality);
         self.gpu = Some(GpuState { window, surface, config, device, queue, renderer });
         self.last_frame = Instant::now();
     }
@@ -293,10 +298,20 @@ impl ApplicationHandler for LiveApp {
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
-            WindowEvent::Focused(false) => {
-                self.mouse_down = false;
-                if self.cursor_captured {
-                    self.set_cursor_captured(false);
+            WindowEvent::Focused(focused) => {
+                self.focused = focused;
+                if focused {
+                    self.last_frame = Instant::now();
+                    event_loop.set_control_flow(ControlFlow::Wait);
+                    if let Some(gpu) = &self.gpu {
+                        gpu.window.request_redraw();
+                    }
+                } else {
+                    self.mouse_down = false;
+                    self.keys.clear();
+                    if self.cursor_captured {
+                        self.set_cursor_captured(false);
+                    }
                 }
             }
             WindowEvent::Resized(new_size) => {
@@ -342,7 +357,11 @@ impl ApplicationHandler for LiveApp {
                             } else {
                                 event_loop.exit();
                             }
-                        } else if code == KeyCode::F5 || code == KeyCode::KeyR {
+                        } else if code == KeyCode::F5
+                            || (code == KeyCode::KeyR
+                                && (self.keys.contains(&KeyCode::ControlLeft)
+                                    || self.keys.contains(&KeyCode::ControlRight)))
+                        {
                             self.reload_scene();
                         } else if code == KeyCode::Digit1 {
                             self.set_quality(QualityPreset::Low);
@@ -381,7 +400,7 @@ impl ApplicationHandler for LiveApp {
                 self.update_camera(dt);
 
                 let fixed_dt = self.world.fixed_dt();
-                self.accumulator += dt;
+                self.accumulator = (self.accumulator + dt).min(fixed_dt * 4.0);
                 let mut steps = 0;
                 while self.accumulator >= fixed_dt && steps < 4 {
                     self.scripts.run_tick(&mut self.world, &mut self.physics);
@@ -398,7 +417,7 @@ impl ApplicationHandler for LiveApp {
                     }
                     let frame = match gpu.surface.get_current_texture() {
                         Ok(f) => f,
-                        Err(wgpu::SurfaceError::Lost) => {
+                        Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
                             gpu.surface.configure(&gpu.device, &gpu.config);
                             return;
                         }
@@ -453,9 +472,12 @@ impl ApplicationHandler for LiveApp {
         }
     }
 
-    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         if let Some(gpu) = &self.gpu {
-            if !gpu.window.is_minimized().unwrap_or(false) {
+            if gpu.window.is_minimized().unwrap_or(false) || !self.focused {
+                event_loop.set_control_flow(ControlFlow::wait_duration(Duration::from_millis(120)));
+            } else {
+                event_loop.set_control_flow(ControlFlow::Wait);
                 gpu.window.request_redraw();
             }
         }

@@ -86,6 +86,7 @@ impl ParticleSystem {
         ((v >> 40) as f32) / ((1u64 << 24) as f32)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn burst(
         &mut self,
         origin: [f32; 3],
@@ -191,6 +192,7 @@ impl HudState {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn set_bar(
         &mut self,
         id: &str,

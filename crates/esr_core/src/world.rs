@@ -2,6 +2,7 @@ use anyhow::{anyhow, Result};
 use bevy_ecs::prelude::*;
 use glam::{Quat, Vec3};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::Path;
 
 use crate::components::{
@@ -45,6 +46,7 @@ pub struct WorldSnapshot {
 
 pub struct EngineWorld {
     pub ecs: World,
+    pub name_index: HashMap<String, Entity>,
     pub metadata: SceneMetadata,
     pub camera: CameraDef,
     pub light: LightDef,
@@ -56,7 +58,11 @@ pub struct EngineWorld {
     pub vars: GameVars,
     pub collision_events: Vec<CollisionEvent>,
     pub audio_queue: Vec<AudioEvent>,
+    /// Full physics rebuild flag (used only on scene reset or explicit transform overrides).
     pub physics_dirty: bool,
+    /// Incremental queues so spawning/deleting entities never nukes Rapier's solver cache.
+    pub physics_added: Vec<Entity>,
+    pub physics_removed: Vec<Entity>,
 }
 
 impl EngineWorld {
@@ -74,6 +80,7 @@ impl EngineWorld {
 
         let mut world = Self {
             ecs: World::new(),
+            name_index: HashMap::with_capacity(scene.entities.len()),
             metadata: scene.scene.clone(),
             camera: scene.camera.clone(),
             light: scene.light.clone(),
@@ -86,11 +93,16 @@ impl EngineWorld {
             collision_events: Vec::new(),
             audio_queue: Vec::new(),
             physics_dirty: false,
+            physics_added: Vec::new(),
+            physics_removed: Vec::new(),
         };
 
         for def in &scene.entities {
             world.spawn_def(def.clone());
         }
+        // Initial physics world is built via PhysicsWorld::from_engine_world
+        world.physics_added.clear();
+        world.physics_dirty = false;
 
         Ok(world)
     }
@@ -105,9 +117,11 @@ impl EngineWorld {
     }
 
     pub fn spawn_def(&mut self, def: EntityDef) -> Entity {
+        let entity_name = def.name.clone();
         let transform =
             Transform::from_pos_rot_scale(Vec3::from_array(def.position), def.rotation_deg, def.scale);
         let mut e = self.ecs.spawn((Name(def.name), Tags(def.tags), transform));
+        let mut has_physics = false;
         if let Some(mesh) = def.mesh {
             let mat = def.material.unwrap_or_default();
             if let Some(ph) = def.physics {
@@ -116,7 +130,7 @@ impl EngineWorld {
                 if let Some(c) = col {
                     e.insert(c);
                 }
-                self.physics_dirty = true;
+                has_physics = true;
             }
             e.insert(mesh);
             e.insert(Material::from(mat));
@@ -130,7 +144,7 @@ impl EngineWorld {
                 if let Some(c) = col {
                     e.insert(c);
                 }
-                self.physics_dirty = true;
+                has_physics = true;
             }
         }
         if let Some(pl) = def.point_light {
@@ -145,14 +159,23 @@ impl EngineWorld {
         if let Some(patrol) = def.patrol {
             e.insert(patrol);
         }
-        e.id()
+        let id = e.id();
+        self.name_index.insert(entity_name, id);
+        if has_physics {
+            self.physics_added.push(id);
+        }
+        id
     }
 
+    /// O(1) lookup via maintained name index.
     pub fn find_entity(&mut self, name: &str) -> Option<Entity> {
-        let mut q = self.ecs.query::<(Entity, &Name)>();
-        q.iter(&self.ecs)
-            .find(|(_, n)| n.0 == name)
-            .map(|(e, _)| e)
+        if let Some(&e) = self.name_index.get(name) {
+            if self.ecs.entities().contains(e) {
+                return Some(e);
+            }
+            self.name_index.remove(name);
+        }
+        None
     }
 
     pub fn entities_with_tag(&mut self, tag: &str) -> Vec<String> {
@@ -169,8 +192,14 @@ impl EngineWorld {
 
     pub fn delete_entity_by_name(&mut self, name: &str) -> bool {
         if let Some(e) = self.find_entity(name) {
+            let had_physics = self.ecs.get::<RigidBody>(e).is_some();
+            self.name_index.remove(name);
             self.ecs.despawn(e);
-            self.physics_dirty = true;
+            if had_physics {
+                self.physics_removed.push(e);
+            }
+            // Cancel any pending add for an entity deleted in the same tick
+            self.physics_added.retain(|&id| id != e);
             true
         } else {
             false
@@ -218,43 +247,46 @@ impl EngineWorld {
         }
     }
 
-    /// Deterministic FNV-1a hash of all entity names and quantized transforms/velocities.
+    /// Deterministic FNV-1a hash of tick, entity names, quantized transforms/scales/velocities.
+    /// Explicitly tags non-finite values so NaN/Inf can never collide with zero!
     pub fn state_hash(&mut self) -> String {
-        let mut rows: Vec<(String, [i64; 3], [i64; 4], [i64; 3])> = Vec::new();
+        type HashRow = (String, [i64; 3], [i64; 4], [i64; 3], [i64; 3]);
+        let mut rows: Vec<HashRow> = Vec::new();
         let mut q = self.ecs.query::<(&Name, &Transform, Option<&RigidBody>)>();
         for (name, tf, rb) in q.iter(&self.ecs) {
-            let p = [
-                (tf.position.x * 1000.0).round() as i64,
-                (tf.position.y * 1000.0).round() as i64,
-                (tf.position.z * 1000.0).round() as i64,
-            ];
+            let p = [q_f32(tf.position.x), q_f32(tf.position.y), q_f32(tf.position.z)];
             let r = [
-                (tf.rotation.x * 1000.0).round() as i64,
-                (tf.rotation.y * 1000.0).round() as i64,
-                (tf.rotation.z * 1000.0).round() as i64,
-                (tf.rotation.w * 1000.0).round() as i64,
+                q_f32(tf.rotation.x),
+                q_f32(tf.rotation.y),
+                q_f32(tf.rotation.z),
+                q_f32(tf.rotation.w),
             ];
+            let s = [q_f32(tf.scale.x), q_f32(tf.scale.y), q_f32(tf.scale.z)];
             let v = if let Some(b) = rb {
                 [
-                    (b.linear_velocity[0] * 1000.0).round() as i64,
-                    (b.linear_velocity[1] * 1000.0).round() as i64,
-                    (b.linear_velocity[2] * 1000.0).round() as i64,
+                    q_f32(b.linear_velocity[0]),
+                    q_f32(b.linear_velocity[1]),
+                    q_f32(b.linear_velocity[2]),
                 ]
             } else {
                 [0; 3]
             };
-            rows.push((name.0.clone(), p, r, v));
+            rows.push((name.0.clone(), p, r, s, v));
         }
         rows.sort_by(|a, b| a.0.cmp(&b.0));
 
         let mut h: u64 = 0xcbf29ce484222325;
         let prime: u64 = 0x100000001b3;
-        for (name, p, r, v) in rows {
+        for b in self.tick.to_le_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(prime);
+        }
+        for (name, p, r, s, v) in rows {
             for b in name.as_bytes() {
                 h ^= *b as u64;
                 h = h.wrapping_mul(prime);
             }
-            for x in p.into_iter().chain(r).chain(v) {
+            for x in p.into_iter().chain(r).chain(s).chain(v) {
                 for b in x.to_le_bytes() {
                     h ^= b as u64;
                     h = h.wrapping_mul(prime);
@@ -383,7 +415,21 @@ impl EngineWorld {
     }
 }
 
+/// Quantize f32 to fixed-point i64, using distinct sentinels for NaN/±Inf.
+fn q_f32(v: f32) -> i64 {
+    if v.is_nan() {
+        i64::MIN + 1
+    } else if v.is_infinite() {
+        if v.is_sign_positive() { i64::MAX - 1 } else { i64::MIN + 2 }
+    } else {
+        (v * 1000.0).round() as i64
+    }
+}
+
 fn round3(v: f32) -> f32 {
+    if !v.is_finite() {
+        return 0.0;
+    }
     (v * 1000.0).round() / 1000.0
 }
 
@@ -391,13 +437,11 @@ fn round3(v: f32) -> f32 {
 mod tests {
     use super::*;
 
-    #[test]
-    fn scene_validation_catches_duplicate_names() {
-        let mut s = SceneFile::default();
-        s.entities.push(EntityDef {
-            name: "dup".into(),
-            tags: vec![],
-            position: [0.0; 3],
+    fn basic_entity(name: &str, pos: [f32; 3]) -> EntityDef {
+        EntityDef {
+            name: name.into(),
+            tags: vec!["prop".into()],
+            position: pos,
             rotation_deg: [0.0; 3],
             scale: [1.0; 3],
             mesh: Some(MeshShape::Box { size: [1.0; 3] }),
@@ -407,8 +451,14 @@ mod tests {
             spin: None,
             bob: None,
             patrol: None,
-        });
-        s.entities.push(s.entities[0].clone());
+        }
+    }
+
+    #[test]
+    fn scene_validation_catches_duplicate_names() {
+        let mut s = SceneFile::default();
+        s.entities.push(basic_entity("dup", [0.0; 3]));
+        s.entities.push(basic_entity("dup", [1.0; 3]));
         let report = s.validate();
         assert!(!report.valid);
     }
@@ -416,22 +466,39 @@ mod tests {
     #[test]
     fn state_hash_is_deterministic() {
         let mut s = SceneFile::default();
-        s.entities.push(EntityDef {
-            name: "cube".into(),
-            tags: vec!["prop".into()],
-            position: [1.0, 2.0, 3.0],
-            rotation_deg: [0.0, 45.0, 0.0],
-            scale: [1.0; 3],
-            mesh: Some(MeshShape::Box { size: [1.0; 3] }),
-            material: None,
-            physics: None,
-            point_light: None,
-            spin: None,
-            bob: None,
-            patrol: None,
-        });
+        s.entities.push(basic_entity("cube", [1.0, 2.0, 3.0]));
         let mut w1 = EngineWorld::from_scene(&s).unwrap();
         let mut w2 = EngineWorld::from_scene(&s).unwrap();
         assert_eq!(w1.state_hash(), w2.state_hash());
+    }
+
+    #[test]
+    fn name_index_tracks_spawn_and_delete() {
+        let mut w = EngineWorld::from_scene(&SceneFile::default()).unwrap();
+        let e = w.spawn_def(basic_entity("hero", [0.0, 1.0, 0.0]));
+        assert_eq!(w.find_entity("hero"), Some(e));
+        assert!(w.delete_entity_by_name("hero"));
+        assert_eq!(w.find_entity("hero"), None);
+        assert!(!w.delete_entity_by_name("hero"));
+    }
+
+    #[test]
+    fn state_hash_distinguishes_nan_scale_and_tick() {
+        let mut s = SceneFile::default();
+        s.entities.push(basic_entity("cube", [0.0; 3]));
+        let mut w1 = EngineWorld::from_scene(&s).unwrap();
+        let h_zero = w1.state_hash();
+
+        w1.tick = 1;
+        assert_ne!(w1.state_hash(), h_zero);
+
+        w1.tick = 0;
+        let e = w1.find_entity("cube").unwrap();
+        w1.ecs.get_mut::<Transform>(e).unwrap().scale = Vec3::new(2.0, 1.0, 1.0);
+        assert_ne!(w1.state_hash(), h_zero);
+
+        w1.ecs.get_mut::<Transform>(e).unwrap().scale = Vec3::ONE;
+        w1.ecs.get_mut::<Transform>(e).unwrap().position.x = f32::NAN;
+        assert_ne!(w1.state_hash(), h_zero);
     }
 }

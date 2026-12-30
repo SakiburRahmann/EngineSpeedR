@@ -279,10 +279,11 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
             let atten = window / (dist * dist * 0.18 + 0.72);
             let rad = pl.color_intensity.xyz * pl.color_intensity.w * atten;
             direct += eval_pbr_light(n_geom, v, pl_dir, rad, albedo, metallic, roughness, f0);
-            // Wide indirect diffuse bounce lifts dark shadows and tints nearby walls/pillars organically
-            let wrap = clamp((dot(n_geom, pl_dir) + 0.72) / 1.72, 0.0, 1.0);
+            // Tightened indirect diffuse bounce keeps warm glow local without bleeding through far walls
+            let wrap = clamp((dot(n_geom, pl_dir) + 0.35) / 1.35, 0.0, 1.0);
+            let near_falloff = clamp(1.0 - norm_d, 0.0, 1.0);
             let lift_albedo = max(albedo, vec3<f32>(0.06));
-            indirect_bounce += rad * lift_albedo * (1.0 - metallic * 0.5) * wrap * 0.24;
+            indirect_bounce += rad * lift_albedo * (1.0 - metallic * 0.5) * (wrap * wrap) * near_falloff * 0.24;
         }
     }
 
@@ -293,11 +294,11 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     // Soft contact AO only at vertical wall/pillar bases so open floors stay luminous
     let side_mask = clamp(1.0 - abs(n_geom.y), 0.0, 1.0);
     let contact_ao = mix(1.0, mix(0.74, 1.0, smoothstep(-0.05, 0.90, in.world_pos.y)), side_mask);
-    // Warm sunlight reflected upward off the arena floor onto shadowed vertical walls & undersides
+    // Warm sunlight reflected upward off the floor onto vertical walls & undersides, gated by sun elevation & ground tint
+    let sun_elev = clamp(l.y, 0.0, 1.0);
     let bounce_dir = clamp(0.65 - n_geom.y * 0.45, 0.0, 1.0);
-    let sun_bounce = globals.light_color.xyz * globals.light_color.w * 0.095 * bounce_dir;
-    // Soft sky shadow fill prevents shadows from collapsing into dead rigid black cutouts
-    let shadow_fill = mix(1.0, 1.28, 1.0 - shadow);
+    let ground_tint = mix(vec3<f32>(0.35), clamp(globals.ambient_ground.xyz * 2.2, vec3<f32>(0.0), vec3<f32>(1.0)), 0.65);
+    let sun_bounce = globals.light_color.xyz * globals.light_color.w * sun_elev * ground_tint * 0.095 * bounce_dir;
 
     let refl = reflect(-v, n_geom);
     let sharp_refl = eval_sky(refl, false);
@@ -306,7 +307,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
 
     let env_fres = fresnel_schlick_roughness(n_dot_v, f0, roughness);
     let kd_amb = (vec3<f32>(1.0) - env_fres) * (1.0 - metallic);
-    let ambient_diff = kd_amb * albedo * (ambient_col * globals.ambient_sky.w * shadow_fill + sun_bounce) * contact_ao;
+    let ambient_diff = kd_amb * albedo * (ambient_col * globals.ambient_sky.w + sun_bounce) * contact_ao;
     let ambient_spec = ibl_refl * env_fres * (1.0 - roughness * 0.58) * (globals.ambient_sky.w * 0.95 + 0.14) * contact_ao;
 
     // Subtle atmospheric grazing rim highlight for figure-ground separation

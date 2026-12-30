@@ -10,6 +10,10 @@ use std::time::SystemTime;
 
 /// Command queue drained from Rhai scripts into EngineWorld + PhysicsWorld each fixed tick.
 /// Keeps scripts deterministic, safe, and borrow-checker free!
+type ParticleCmd = ([f32; 3], usize, [f32; 3], f32, f32, f32, f32);
+type HudTextCmd = (String, String, f32, f32, f32, [f32; 4]);
+type HudBarCmd = (String, f32, f32, f32, f32, f32, [f32; 4], [f32; 4]);
+
 #[derive(Default)]
 struct ScriptCmds {
     impulses: Vec<(String, [f32; 3])>,
@@ -17,9 +21,9 @@ struct ScriptCmds {
     set_pos: Vec<(String, [f32; 3])>,
     spawns: Vec<EntityDef>,
     deletes: Vec<String>,
-    particles: Vec<([f32; 3], usize, [f32; 3], f32, f32, f32, f32)>,
-    hud_texts: Vec<(String, String, f32, f32, f32, [f32; 4])>,
-    hud_bars: Vec<(String, f32, f32, f32, f32, f32, [f32; 4], [f32; 4])>,
+    particles: Vec<ParticleCmd>,
+    hud_texts: Vec<HudTextCmd>,
+    hud_bars: Vec<HudBarCmd>,
     crosshair: Option<bool>,
     sfx: Vec<AudioEvent>,
     vars_num: Vec<(String, f64)>,
@@ -195,7 +199,7 @@ impl ScriptRuntime {
                     .filter(|(_, ts)| ts.iter().any(|t| t == tag))
                     .map(|(n, _)| Dynamic::from(n.clone()))
                     .collect();
-                out.sort_by(|a, b| a.to_string().cmp(&b.to_string()));
+                out.sort_by_key(|a| a.to_string());
                 out
             });
         }
@@ -439,6 +443,15 @@ impl ScriptRuntime {
     }
 
     pub fn reload(&mut self) -> Result<bool> {
+        self.reload_inner(true)
+    }
+
+    /// Hot-reload AST while preserving live gameplay vars/score (does not re-run on_init).
+    pub fn reload_preserve_state(&mut self) -> Result<bool> {
+        self.reload_inner(false)
+    }
+
+    fn reload_inner(&mut self, reset_init: bool) -> Result<bool> {
         let Some(path) = &self.script_path else {
             return Ok(false);
         };
@@ -453,7 +466,9 @@ impl ScriptRuntime {
             .map_err(|e| anyhow::anyhow!("Script compile error in '{}': {e}", path.display()))?;
         self.last_mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
         self.ast = Some(ast);
-        self.init_called = false;
+        if reset_init {
+            self.init_called = false;
+        }
         self.last_error = None;
         Ok(true)
     }
@@ -468,7 +483,7 @@ impl ScriptRuntime {
         if self.last_mtime == Some(mtime) {
             return false;
         }
-        match self.reload() {
+        match self.reload_preserve_state() {
             Ok(changed) => changed,
             Err(e) => {
                 self.last_error = Some(e.to_string());
@@ -531,20 +546,28 @@ impl ScriptRuntime {
                 }
             }
             for (name, ent) in entities_for_ground {
-                let g = physics.is_grounded(world, ent, 1.05);
+                let g = physics.is_grounded_auto(world, ent);
                 s.grounded.insert(name, g);
             }
         }
 
         let mut scope = Scope::new();
+        let mut init_err: Option<String> = None;
         if !self.init_called {
-            let _ = self.engine.call_fn::<()>(&mut scope, ast, "on_init", ());
+            if let Err(e) = self.engine.call_fn::<()>(&mut scope, ast, "on_init", ()) {
+                let msg = e.to_string();
+                // Ignore missing on_init(); report all real runtime errors.
+                if !msg.contains("Function not found: on_init") {
+                    eprintln!("[speedr/script] on_init error: {msg}");
+                    init_err = Some(format!("on_init: {msg}"));
+                }
+            }
             self.init_called = true;
         }
         if let Err(e) = self.engine.call_fn::<()>(&mut scope, ast, "on_tick", ()) {
             self.last_error = Some(e.to_string());
         } else {
-            self.last_error = None;
+            self.last_error = init_err;
         }
 
         // Drain queued commands back into EngineWorld & PhysicsWorld
@@ -563,9 +586,7 @@ impl ScriptRuntime {
                 world.spawn_def(def);
             }
         }
-        if world.physics_dirty {
-            physics.sync_from_ecs(world);
-        }
+        physics.sync_incremental(world);
         for (name, imp) in c.impulses.drain(..) {
             if let Some(e) = world.find_entity(&name) {
                 physics.apply_impulse(e, imp);
@@ -619,5 +640,44 @@ impl ScriptRuntime {
             }
         }
         p.to_path_buf()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use esr_core::SceneFile;
+
+    fn temp_script(name: &str, code: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!("esr_test_{name}_{}.rhai", std::process::id()));
+        std::fs::write(&p, code).unwrap();
+        p
+    }
+
+    #[test]
+    fn on_init_runtime_error_is_reported() {
+        let p = temp_script("init_err", "fn on_init() { let x = 1 / 0; }\nfn on_tick() {}");
+        let mut w = EngineWorld::from_scene(&SceneFile::default()).unwrap();
+        let mut phys = PhysicsWorld::from_engine_world(&mut w);
+        let mut rt = ScriptRuntime::new(Some(p.clone())).unwrap();
+        rt.run_tick(&mut w, &mut phys);
+        let _ = std::fs::remove_file(&p);
+        assert!(rt.last_error.as_deref().unwrap_or("").contains("on_init"));
+    }
+
+    #[test]
+    fn hot_reload_preserves_game_vars() {
+        let p = temp_script("preserve", "fn on_init() { set_num(\"score\", 0.0); }\nfn on_tick() {}");
+        let mut w = EngineWorld::from_scene(&SceneFile::default()).unwrap();
+        let mut phys = PhysicsWorld::from_engine_world(&mut w);
+        let mut rt = ScriptRuntime::new(Some(p.clone())).unwrap();
+        rt.run_tick(&mut w, &mut phys);
+        w.vars.numbers.insert("score".into(), 42.0);
+        std::fs::write(&p, "fn on_init() { set_num(\"score\", 0.0); }\nfn on_tick() { set_num(\"ticked\", 1.0); }").unwrap();
+        rt.reload_preserve_state().unwrap();
+        rt.run_tick(&mut w, &mut phys);
+        let _ = std::fs::remove_file(&p);
+        assert_eq!(w.vars.numbers.get("score").copied(), Some(42.0));
+        assert_eq!(w.vars.numbers.get("ticked").copied(), Some(1.0));
     }
 }

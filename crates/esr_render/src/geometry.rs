@@ -43,14 +43,26 @@ pub struct MeshData {
     pub indices: Vec<u32>,
 }
 
-pub fn load_gltf_mesh(path: impl AsRef<Path>) -> Result<MeshData> {
-    let p = path.as_ref();
-    let (doc, buffers, _) =
-        gltf::import(p).with_context(|| format!("Failed to load glTF asset '{}'", p.display()))?;
-    let mut vertices = Vec::new();
-    let mut indices = Vec::new();
-    for mesh in doc.meshes() {
+fn append_gltf_node(
+    node: gltf::Node<'_>,
+    parent_mat: glam::Mat4,
+    buffers: &[gltf::buffer::Data],
+    vertices: &mut Vec<Vertex>,
+    indices: &mut Vec<u32>,
+) {
+    let local_mat = glam::Mat4::from_cols_array_2d(&node.transform().matrix());
+    let world_mat = parent_mat * local_mat;
+    let normal_mat = if world_mat.determinant().abs() > 1e-8 {
+        world_mat.inverse().transpose()
+    } else {
+        glam::Mat4::IDENTITY
+    };
+
+    if let Some(mesh) = node.mesh() {
         for prim in mesh.primitives() {
+            if prim.mode() != gltf::mesh::Mode::Triangles {
+                continue;
+            }
             let reader = prim.reader(|buf| Some(&buffers[buf.index()]));
             let Some(pos_iter) = reader.read_positions() else {
                 continue;
@@ -65,10 +77,15 @@ pub fn load_gltf_mesh(path: impl AsRef<Path>) -> Result<MeshData> {
                 .map(|tc| tc.into_f32().collect())
                 .unwrap_or_else(|| vec![[0.0, 0.0]; positions.len()]);
             let base = vertices.len() as u32;
-            for i in 0..positions.len() {
+            for (i, pos) in positions.iter().enumerate() {
+                let p_ws = world_mat.transform_point3(glam::Vec3::from_array(*pos));
+                let n_raw = normals.get(i).copied().unwrap_or([0.0, 1.0, 0.0]);
+                let n_ws = normal_mat
+                    .transform_vector3(glam::Vec3::from_array(n_raw))
+                    .normalize_or(glam::Vec3::Y);
                 vertices.push(Vertex {
-                    position: positions[i],
-                    normal: normals.get(i).copied().unwrap_or([0.0, 1.0, 0.0]),
+                    position: p_ws.to_array(),
+                    normal: n_ws.to_array(),
                     uv: uvs.get(i).copied().unwrap_or([0.0, 0.0]),
                 });
             }
@@ -83,8 +100,29 @@ pub fn load_gltf_mesh(path: impl AsRef<Path>) -> Result<MeshData> {
             }
         }
     }
+
+    for child in node.children() {
+        append_gltf_node(child, world_mat, buffers, vertices, indices);
+    }
+}
+
+pub fn load_gltf_mesh(path: impl AsRef<Path>) -> Result<MeshData> {
+    let p = path.as_ref();
+    let (doc, buffers, _) =
+        gltf::import(p).with_context(|| format!("Failed to load glTF asset '{}'", p.display()))?;
+    let mut vertices = Vec::new();
+    let mut indices = Vec::new();
+    if let Some(scene) = doc.default_scene().or_else(|| doc.scenes().next()) {
+        for node in scene.nodes() {
+            append_gltf_node(node, glam::Mat4::IDENTITY, &buffers, &mut vertices, &mut indices);
+        }
+    } else {
+        for node in doc.nodes() {
+            append_gltf_node(node, glam::Mat4::IDENTITY, &buffers, &mut vertices, &mut indices);
+        }
+    }
     if vertices.is_empty() {
-        anyhow::bail!("glTF asset '{}' contained no mesh geometry", p.display());
+        anyhow::bail!("glTF asset '{}' contained no triangle mesh geometry", p.display());
     }
     Ok(MeshData { vertices, indices })
 }
