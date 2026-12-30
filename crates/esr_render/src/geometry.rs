@@ -1,0 +1,178 @@
+use bytemuck::{Pod, Zeroable};
+use esr_core::MeshShape;
+use std::f32::consts::TAU;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct Vertex {
+    pub position: [f32; 3],
+    pub normal: [f32; 3],
+    pub uv: [f32; 2],
+}
+
+impl Vertex {
+    pub fn desc() -> wgpu::VertexBufferLayout<'static> {
+        wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<Vertex>() as wgpu::BufferAddress,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &[
+                wgpu::VertexAttribute {
+                    offset: 0,
+                    shader_location: 0,
+                    format: wgpu::VertexFormat::Float32x3,
+                },
+                wgpu::VertexAttribute {
+                    offset: 12,
+                    shader_location: 1,
+                    format: wgpu::VertexFormat::Float32x3,
+                },
+                wgpu::VertexAttribute {
+                    offset: 24,
+                    shader_location: 2,
+                    format: wgpu::VertexFormat::Float32x2,
+                },
+            ],
+        }
+    }
+}
+
+pub struct MeshData {
+    pub vertices: Vec<Vertex>,
+    pub indices: Vec<u32>,
+}
+
+pub fn build_unit_box() -> MeshData {
+    let faces: [([f32; 3], [[f32; 3]; 4]); 6] = [
+        // +Z
+        ([0.0, 0.0, 1.0], [[-0.5, -0.5, 0.5], [0.5, -0.5, 0.5], [0.5, 0.5, 0.5], [-0.5, 0.5, 0.5]]),
+        // -Z
+        ([0.0, 0.0, -1.0], [[0.5, -0.5, -0.5], [-0.5, -0.5, -0.5], [-0.5, 0.5, -0.5], [0.5, 0.5, -0.5]]),
+        // +X
+        ([1.0, 0.0, 0.0], [[0.5, -0.5, 0.5], [0.5, -0.5, -0.5], [0.5, 0.5, -0.5], [0.5, 0.5, 0.5]]),
+        // -X
+        ([-1.0, 0.0, 0.0], [[-0.5, -0.5, -0.5], [-0.5, -0.5, 0.5], [-0.5, 0.5, 0.5], [-0.5, 0.5, -0.5]]),
+        // +Y
+        ([0.0, 1.0, 0.0], [[-0.5, 0.5, 0.5], [0.5, 0.5, 0.5], [0.5, 0.5, -0.5], [-0.5, 0.5, -0.5]]),
+        // -Y
+        ([0.0, -1.0, 0.0], [[-0.5, -0.5, -0.5], [0.5, -0.5, -0.5], [0.5, -0.5, 0.5], [-0.5, -0.5, 0.5]]),
+    ];
+    let uvs = [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]];
+    let mut vertices = Vec::with_capacity(24);
+    let mut indices = Vec::with_capacity(36);
+    for (i, (n, corners)) in faces.iter().enumerate() {
+        let base = (i * 4) as u32;
+        for j in 0..4 {
+            vertices.push(Vertex {
+                position: corners[j],
+                normal: *n,
+                uv: uvs[j],
+            });
+        }
+        indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+    MeshData { vertices, indices }
+}
+
+pub fn build_unit_plane() -> MeshData {
+    let vertices = vec![
+        Vertex { position: [-0.5, 0.0,  0.5], normal: [0.0, 1.0, 0.0], uv: [0.0, 1.0] },
+        Vertex { position: [ 0.5, 0.0,  0.5], normal: [0.0, 1.0, 0.0], uv: [1.0, 1.0] },
+        Vertex { position: [ 0.5, 0.0, -0.5], normal: [0.0, 1.0, 0.0], uv: [1.0, 0.0] },
+        Vertex { position: [-0.5, 0.0, -0.5], normal: [0.0, 1.0, 0.0], uv: [0.0, 0.0] },
+    ];
+    let indices = vec![0, 1, 2, 0, 2, 3];
+    MeshData { vertices, indices }
+}
+
+pub fn build_unit_sphere(stacks: u32, slices: u32) -> MeshData {
+    let mut vertices = Vec::new();
+    let mut indices = Vec::new();
+    for i in 0..=stacks {
+        let v = i as f32 / stacks as f32;
+        let phi = v * std::f32::consts::PI;
+        let sin_p = phi.sin();
+        let cos_p = phi.cos();
+        for j in 0..=slices {
+            let u = j as f32 / slices as f32;
+            let theta = u * TAU;
+            let x = sin_p * theta.cos();
+            let y = cos_p;
+            let z = sin_p * theta.sin();
+            vertices.push(Vertex {
+                position: [x, y, z],
+                normal: [x, y, z],
+                uv: [u, v],
+            });
+        }
+    }
+    let stride = slices + 1;
+    for i in 0..stacks {
+        for j in 0..slices {
+            let a = i * stride + j;
+            let b = a + stride;
+            indices.extend_from_slice(&[a, a + 1, b, a + 1, b + 1, b]);
+        }
+    }
+    MeshData { vertices, indices }
+}
+
+pub fn build_unit_cylinder(segments: u32) -> MeshData {
+    let mut vertices = Vec::new();
+    let mut indices = Vec::new();
+
+    // Side wall
+    for i in 0..=segments {
+        let u = i as f32 / segments as f32;
+        let a = u * TAU;
+        let (x, z) = (a.cos(), a.sin());
+        vertices.push(Vertex { position: [x, -0.5, z], normal: [x, 0.0, z], uv: [u, 1.0] });
+        vertices.push(Vertex { position: [x,  0.5, z], normal: [x, 0.0, z], uv: [u, 0.0] });
+    }
+    for i in 0..segments {
+        let b = i * 2;
+        indices.extend_from_slice(&[b, b + 1, b + 2, b + 2, b + 1, b + 3]);
+    }
+
+    // Top cap
+    let top_center = vertices.len() as u32;
+    vertices.push(Vertex { position: [0.0, 0.5, 0.0], normal: [0.0, 1.0, 0.0], uv: [0.5, 0.5] });
+    for i in 0..=segments {
+        let a = (i as f32 / segments as f32) * TAU;
+        let (x, z) = (a.cos(), a.sin());
+        vertices.push(Vertex {
+            position: [x, 0.5, z],
+            normal: [0.0, 1.0, 0.0],
+            uv: [x * 0.5 + 0.5, z * 0.5 + 0.5],
+        });
+    }
+    for i in 0..segments {
+        indices.extend_from_slice(&[top_center, top_center + 1 + i + 1, top_center + 1 + i]);
+    }
+
+    // Bottom cap
+    let bot_center = vertices.len() as u32;
+    vertices.push(Vertex { position: [0.0, -0.5, 0.0], normal: [0.0, -1.0, 0.0], uv: [0.5, 0.5] });
+    for i in 0..=segments {
+        let a = (i as f32 / segments as f32) * TAU;
+        let (x, z) = (a.cos(), a.sin());
+        vertices.push(Vertex {
+            position: [x, -0.5, z],
+            normal: [0.0, -1.0, 0.0],
+            uv: [x * 0.5 + 0.5, z * 0.5 + 0.5],
+        });
+    }
+    for i in 0..segments {
+        indices.extend_from_slice(&[bot_center, bot_center + 1 + i, bot_center + 1 + i + 1]);
+    }
+
+    MeshData { vertices, indices }
+}
+
+pub fn shape_scale(shape: MeshShape) -> glam::Vec3 {
+    match shape {
+        MeshShape::Box { size } => glam::Vec3::from_array(size),
+        MeshShape::Sphere { radius } => glam::Vec3::splat(radius),
+        MeshShape::Cylinder { radius, height } => glam::Vec3::new(radius, height, radius),
+        MeshShape::Plane { size } => glam::Vec3::new(size[0], 1.0, size[1]),
+    }
+}

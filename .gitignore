@@ -1,0 +1,6 @@
+/target
+/*.png
+/*.tmp
+.env
+.env.local
+.env.*.local

@@ -1,0 +1,168 @@
+[scene]
+name = "EngineSpeedR Arena"
+version = 1
+tick_hz = 60
+gravity = [0.0, -9.81, 0.0]
+description = "Showcase 3D scene with PBR materials, directional PCF shadows, glowing core, and deterministic falling rigid bodies."
+
+[camera]
+position = [0.0, 5.2, 15.6]
+target = [0.0, 2.3, -1.0]
+fov_deg = 46.0
+near = 0.1
+far = 220.0
+
+[light]
+direction = [0.65, -0.52, -0.55]
+color = [1.0, 0.91, 0.76]
+intensity = 5.2
+ambient_sky = [0.32, 0.54, 0.92]
+ambient_ground = [0.16, 0.14, 0.13]
+ambient_intensity = 0.28
+
+[environment]
+sky_zenith = [0.06, 0.20, 0.56]
+sky_horizon = [0.78, 0.84, 0.94]
+fog_color = [0.68, 0.75, 0.86]
+fog_density = 0.005
+exposure = 1.08
+quality = "medium"
+
+# --- Arena Ground ---
+[[entity]]
+name = "ground"
+tags = ["static", "arena"]
+position = [0.0, -0.25, 0.0]
+mesh = { shape = "box", size = [40.0, 0.5, 40.0] }
+material = { color = [0.22, 0.25, 0.31], checker = true, checker_scale = 0.5, checker_color = [0.34, 0.39, 0.46], roughness = 0.82, metallic = 0.05 }
+physics = { body = "static", friction = 0.85, restitution = 0.25 }
+
+[[entity]]
+name = "dais_outer"
+tags = ["static", "arena"]
+position = [0.0, 0.2, 0.0]
+mesh = { shape = "cylinder", radius = 5.4, height = 0.4 }
+material = { color = [0.18, 0.21, 0.28], roughness = 0.38, metallic = 0.45 }
+physics = { body = "static", friction = 0.8 }
+
+[[entity]]
+name = "dais_inner"
+tags = ["static", "arena"]
+position = [0.0, 0.55, 0.0]
+mesh = { shape = "cylinder", radius = 2.7, height = 0.35 }
+material = { color = [0.88, 0.62, 0.20], roughness = 0.24, metallic = 0.88 }
+physics = { body = "static", friction = 0.7 }
+
+# --- Four Architectural Pillars (Framed Cleanly Around Hero Core) ---
+[[entity]]
+name = "pillar_nw"
+tags = ["static", "pillar"]
+position = [-8.2, 2.8, -6.5]
+mesh = { shape = "box", size = [1.35, 5.6, 1.35] }
+material = { color = [0.80, 0.82, 0.86], roughness = 0.62, metallic = 0.06 }
+physics = { body = "static" }
+
+[[entity]]
+name = "pillar_ne"
+tags = ["static", "pillar"]
+position = [8.2, 2.8, -6.5]
+mesh = { shape = "box", size = [1.35, 5.6, 1.35] }
+material = { color = [0.80, 0.82, 0.86], roughness = 0.62, metallic = 0.06 }
+physics = { body = "static" }
+
+[[entity]]
+name = "pillar_sw"
+tags = ["static", "pillar"]
+position = [-8.8, 2.6, 5.2]
+mesh = { shape = "box", size = [1.3, 5.2, 1.3] }
+material = { color = [0.80, 0.82, 0.86], roughness = 0.62, metallic = 0.06 }
+physics = { body = "static" }
+
+[[entity]]
+name = "pillar_se"
+tags = ["static", "pillar"]
+position = [8.8, 2.6, 5.2]
+mesh = { shape = "box", size = [1.3, 5.2, 1.3] }
+material = { color = [0.80, 0.82, 0.86], roughness = 0.62, metallic = 0.06 }
+physics = { body = "static" }
+
+# --- Glowing Energy Core (Animated Procedural Components) ---
+[[entity]]
+name = "energy_core"
+tags = ["hero", "beacon"]
+position = [0.0, 2.85, 0.0]
+mesh = { shape = "box", size = [1.65, 1.65, 1.65] }
+rotation_deg = [22.0, 45.0, 12.0]
+material = { color = [0.12, 0.82, 1.0], emissive = [0.10, 0.72, 1.0], emissive_strength = 2.8, roughness = 0.14, metallic = 0.65 }
+spin = { axis = [0.25, 1.0, 0.15], speed_deg = 42.0 }
+bob = { amplitude = 0.28, frequency = 0.45, base_y = 2.85 }
+
+# --- Dynamic Physics Props (Fall, Stack & Bounce Deterministically) ---
+[[entity]]
+name = "crate_orange_1"
+tags = ["dynamic", "crate"]
+position = [-3.6, 1.4, 2.6]
+rotation_deg = [0.0, 18.0, 0.0]
+mesh = { shape = "box", size = [1.4, 1.4, 1.4] }
+material = { color = [0.95, 0.36, 0.12], roughness = 0.42, metallic = 0.05 }
+physics = { body = "dynamic", mass = 2.0, restitution = 0.24, friction = 0.72 }
+
+[[entity]]
+name = "crate_orange_2"
+tags = ["dynamic", "crate"]
+position = [-3.4, 3.3, 2.5]
+rotation_deg = [0.0, 42.0, 0.0]
+mesh = { shape = "box", size = [1.15, 1.15, 1.15] }
+material = { color = [0.99, 0.66, 0.14], roughness = 0.38, metallic = 0.06 }
+physics = { body = "dynamic", mass = 1.4, restitution = 0.26, friction = 0.72 }
+
+[[entity]]
+name = "crate_teal_1"
+tags = ["dynamic", "crate"]
+position = [4.0, 2.0, 1.8]
+rotation_deg = [6.0, -24.0, 0.0]
+mesh = { shape = "box", size = [1.45, 1.45, 1.45] }
+material = { color = [0.08, 0.68, 0.64], roughness = 0.32, metallic = 0.22 }
+physics = { body = "dynamic", mass = 2.4, restitution = 0.20, friction = 0.75 }
+
+[[entity]]
+name = "metal_sphere_hero"
+tags = ["dynamic", "ball"]
+position = [2.6, 4.0, 3.2]
+mesh = { shape = "sphere", radius = 0.98 }
+material = { color = [0.92, 0.94, 0.97], roughness = 0.09, metallic = 0.98 }
+physics = { body = "dynamic", mass = 3.0, restitution = 0.62, friction = 0.45, linear_velocity = [-0.35, 0.0, -0.15] }
+
+[[entity]]
+name = "ruby_sphere"
+tags = ["dynamic", "ball"]
+position = [-4.6, 4.8, -2.4]
+mesh = { shape = "sphere", radius = 0.92 }
+material = { color = [0.90, 0.12, 0.22], roughness = 0.18, metallic = 0.40 }
+physics = { body = "dynamic", mass = 1.8, restitution = 0.68, friction = 0.4, linear_velocity = [0.55, 0.0, 0.25] }
+
+[[entity]]
+name = "copper_cylinder"
+tags = ["dynamic", "prop"]
+position = [1.2, 3.4, -3.6]
+rotation_deg = [10.0, 0.0, 14.0]
+mesh = { shape = "cylinder", radius = 0.70, height = 2.0 }
+material = { color = [0.88, 0.48, 0.28], roughness = 0.22, metallic = 0.94 }
+physics = { body = "dynamic", mass = 2.5, restitution = 0.32, friction = 0.6 }
+
+[[entity]]
+name = "cobalt_monolith"
+tags = ["static", "accent"]
+position = [-6.4, 2.2, -2.8]
+rotation_deg = [0.0, 22.0, 0.0]
+mesh = { shape = "box", size = [1.2, 4.4, 3.2] }
+material = { color = [0.16, 0.34, 0.68], roughness = 0.34, metallic = 0.55 }
+physics = { body = "static" }
+
+[[entity]]
+name = "amber_tower"
+tags = ["static", "accent"]
+position = [6.4, 1.9, -2.6]
+mesh = { shape = "cylinder", radius = 1.05, height = 3.8 }
+material = { color = [0.95, 0.68, 0.18], roughness = 0.20, metallic = 0.88 }
+physics = { body = "static" }

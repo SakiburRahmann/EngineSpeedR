@@ -1,0 +1,15 @@
+[package]
+name = "esr_render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bevy_ecs.workspace = true
+bytemuck.workspace = true
+glam.workspace = true
+image.workspace = true
+pollster.workspace = true
+wgpu.workspace = true
+esr_core.workspace = true
