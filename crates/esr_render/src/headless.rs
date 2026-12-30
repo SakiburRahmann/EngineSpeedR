@@ -144,3 +144,90 @@ impl HeadlessContext {
         Ok(stats)
     }
 }
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct BenchReport {
+    pub gpu: String,
+    pub backend: String,
+    pub width: u32,
+    pub height: u32,
+    pub quality: String,
+    pub render_scale: f32,
+    pub warmup_frames: u32,
+    pub frames: u32,
+    pub avg_ms: f64,
+    pub p50_ms: f64,
+    pub p95_ms: f64,
+    pub p99_ms: f64,
+    pub min_ms: f64,
+    pub max_ms: f64,
+    pub avg_fps: f64,
+    pub p95_fps: f64,
+    pub mtri_per_sec: f64,
+    pub stats: RenderStats,
+}
+
+impl HeadlessContext {
+    /// Measure real steady-state GPU frame time & FPS (warm pipelines, zero readback or PNG I/O).
+    pub fn benchmark(
+        &mut self,
+        world: &mut EngineWorld,
+        warmup_frames: u32,
+        frames: u32,
+    ) -> BenchReport {
+        let frames = frames.max(1);
+        for _ in 0..warmup_frames {
+            self.renderer
+                .render_to_view(&self.device, &self.queue, &self.target_view, world);
+        }
+        self.device.poll(wgpu::Maintain::Wait);
+
+        let mut times_ms = Vec::with_capacity(frames as usize);
+        let mut last_stats = RenderStats::default();
+        for _ in 0..frames {
+            let t0 = std::time::Instant::now();
+            last_stats =
+                self.renderer
+                    .render_to_view(&self.device, &self.queue, &self.target_view, world);
+            self.device.poll(wgpu::Maintain::Wait);
+            times_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        times_ms.sort_by(|a, b| a.total_cmp(b));
+        let sum: f64 = times_ms.iter().sum();
+        let avg_ms = sum / (times_ms.len() as f64);
+        let pct = |p: f64| -> f64 {
+            let idx = ((times_ms.len() as f64 - 1.0) * p).round().clamp(0.0, (times_ms.len() - 1) as f64) as usize;
+            times_ms[idx]
+        };
+        let p50_ms = pct(0.50);
+        let p95_ms = pct(0.95);
+        let p99_ms = pct(0.99);
+        let min_ms = *times_ms.first().unwrap_or(&avg_ms);
+        let max_ms = *times_ms.last().unwrap_or(&avg_ms);
+        let avg_fps = if avg_ms > 0.0001 { 1000.0 / avg_ms } else { 0.0 };
+        let p95_fps = if p95_ms > 0.0001 { 1000.0 / p95_ms } else { 0.0 };
+        let mtri_per_sec = (last_stats.triangles as f64) * avg_fps / 1_000_000.0;
+        let round2 = |v: f64| (v * 100.0).round() / 100.0;
+
+        BenchReport {
+            gpu: self.renderer.adapter_name.clone(),
+            backend: self.renderer.backend_name.clone(),
+            width: self.renderer.width,
+            height: self.renderer.height,
+            quality: self.renderer.quality.label().to_string(),
+            render_scale: self.renderer.render_scale,
+            warmup_frames,
+            frames,
+            avg_ms: round2(avg_ms),
+            p50_ms: round2(p50_ms),
+            p95_ms: round2(p95_ms),
+            p99_ms: round2(p99_ms),
+            min_ms: round2(min_ms),
+            max_ms: round2(max_ms),
+            avg_fps: round2(avg_fps),
+            p95_fps: round2(p95_fps),
+            mtri_per_sec: round2(mtri_per_sec),
+            stats: last_stats,
+        }
+    }
+}

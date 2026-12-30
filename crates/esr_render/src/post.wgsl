@@ -92,8 +92,26 @@ fn combine_and_tonemap(uv: vec2<f32>) -> vec3<f32> {
 @fragment
 fn fs_composite(in: FsOut) -> @location(0) vec4<f32> {
     let mapped = combine_and_tonemap(in.uv);
+    var out_col = mapped;
+    // Optional fast CAS-style sharpening when upscaling from internal render_scale < 1.0
+    if (post.texel.z > 0.01) {
+        let inv = post.texel.xy;
+        let uv = in.uv;
+        let exposure = post.params.x;
+        var srgb = linear_to_srgb(mapped);
+        let n = linear_to_srgb(aces_tonemap(textureSampleLevel(hdr_tex, lin_samp, uv + vec2<f32>(0.0, -inv.y), 0.0).rgb * exposure));
+        let s = linear_to_srgb(aces_tonemap(textureSampleLevel(hdr_tex, lin_samp, uv + vec2<f32>(0.0,  inv.y), 0.0).rgb * exposure));
+        let w = linear_to_srgb(aces_tonemap(textureSampleLevel(hdr_tex, lin_samp, uv + vec2<f32>(-inv.x, 0.0), 0.0).rgb * exposure));
+        let e = linear_to_srgb(aces_tonemap(textureSampleLevel(hdr_tex, lin_samp, uv + vec2<f32>( inv.x, 0.0), 0.0).rgb * exposure));
+        let mn = min(srgb, min(min(n, s), min(w, e)));
+        let mx = max(srgb, max(max(n, s), max(w, e)));
+        let amp = clamp(min(mn, 1.0 - mx) / max(mx, vec3<f32>(0.001)), vec3<f32>(0.0), vec3<f32>(1.0));
+        let wt = sqrt(amp) * (-0.18 * post.texel.z);
+        srgb = clamp((srgb + (n + s + w + e) * wt) / (1.0 + 4.0 * wt), vec3<f32>(0.0), vec3<f32>(1.0));
+        out_col = srgb_to_linear(srgb);
+    }
     let dither = (dither_hash(in.clip_pos.xy) - 0.5) * (1.0 / 255.0);
-    return vec4<f32>(clamp(mapped + dither, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+    return vec4<f32>(clamp(out_col + dither, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
 }
 
 // Tonemap to perceptual sRGB + pack Rec.709 luma into alpha for FXAA 3.11 edge detection
@@ -230,7 +248,19 @@ fn fs_fxaa(in: FsOut) -> @location(0) vec4<f32> {
         final_uv.x += final_off * step_len;
     }
 
-    let aa_srgb = textureSampleLevel(hdr_tex, lin_samp, final_uv, 0.0).rgb;
+    var aa_srgb = textureSampleLevel(hdr_tex, lin_samp, final_uv, 0.0).rgb;
+    // Fast 5-tap FidelityFX CAS-inspired sharpening when upscaling from render_scale < 1.0
+    if (post.texel.z > 0.01) {
+        let cn = textureSampleLevel(hdr_tex, lin_samp, final_uv + vec2<f32>( 0.0, -inv.y), 0.0).rgb;
+        let cs = textureSampleLevel(hdr_tex, lin_samp, final_uv + vec2<f32>( 0.0,  inv.y), 0.0).rgb;
+        let cw = textureSampleLevel(hdr_tex, lin_samp, final_uv + vec2<f32>(-inv.x,  0.0), 0.0).rgb;
+        let ce = textureSampleLevel(hdr_tex, lin_samp, final_uv + vec2<f32>( inv.x,  0.0), 0.0).rgb;
+        let mn = min(aa_srgb, min(min(cn, cs), min(cw, ce)));
+        let mx = max(aa_srgb, max(max(cn, cs), max(cw, ce)));
+        let amp = clamp(min(mn, 1.0 - mx) / max(mx, vec3<f32>(0.001)), vec3<f32>(0.0), vec3<f32>(1.0));
+        let wt = sqrt(amp) * (-0.18 * post.texel.z);
+        aa_srgb = clamp((aa_srgb + (cn + cs + cw + ce) * wt) / (1.0 + 4.0 * wt), vec3<f32>(0.0), vec3<f32>(1.0));
+    }
     let lin = srgb_to_linear(aa_srgb + dither);
     return vec4<f32>(lin, 1.0);
 }

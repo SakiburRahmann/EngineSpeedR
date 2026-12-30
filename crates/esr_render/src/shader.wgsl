@@ -23,8 +23,9 @@ struct GlobalUniform {
 };
 
 @group(0) @binding(0) var<uniform> globals: GlobalUniform;
-@group(0) @binding(1) var shadow_map: texture_depth_2d;
-@group(0) @binding(2) var shadow_sampler: sampler_comparison;
+@group(0) @binding(1) var shadow_map_0: texture_depth_2d;
+@group(0) @binding(2) var shadow_map_1: texture_depth_2d;
+@group(0) @binding(3) var shadow_sampler: sampler_comparison;
 
 struct VertexIn {
     @location(0) pos: vec3<f32>,
@@ -175,28 +176,18 @@ fn eval_pbr_light(
     return (kd * albedo / PI + spec) * radiance * n_dot_l;
 }
 
-fn sample_cascade(proj: vec3<f32>, cascade_idx: f32, n_dot_l: f32, angle: f32, bias_scale: f32) -> f32 {
-    let u_local = proj.x * 0.5 + 0.5;
-    let v_local = -proj.y * 0.5 + 0.5;
-    if (u_local < 0.0 || u_local > 1.0 || v_local < 0.0 || v_local > 1.0 || proj.z < 0.0 || proj.z > 1.0) {
+fn sample_depth_pcf(map: texture_depth_2d, proj: vec3<f32>, n_dot_l: f32, angle: f32, bias_scale: f32) -> f32 {
+    let uv = vec2<f32>(proj.x * 0.5 + 0.5, -proj.y * 0.5 + 0.5);
+    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || proj.z < 0.0 || proj.z > 1.0) {
         return 1.0;
     }
-    let half_min = cascade_idx * 0.5;
-    let pad_u = globals.shadow_params.x * 1.5;
-    let pad_v = globals.shadow_params.y * 1.5;
-    let u_min = half_min + pad_u;
-    let u_max = half_min + 0.5 - pad_u;
-    let v_min = pad_v;
-    let v_max = 1.0 - pad_v;
-    let uv = vec2<f32>(half_min + u_local * 0.5, v_local);
     let bias = max(0.0016 * bias_scale * (1.0 - n_dot_l), 0.0005 * bias_scale);
     let depth = proj.z - bias;
     if (globals.light_dir.w < 0.5) {
-        let cuv = vec2<f32>(clamp(uv.x, u_min, u_max), clamp(uv.y, v_min, v_max));
-        return textureSampleCompareLevel(shadow_map, shadow_sampler, cuv, depth);
+        return textureSampleCompareLevel(map, shadow_sampler, uv, depth);
     }
-    // 12-tap rotated Poisson-disk PCF clamped strictly inside this cascade's atlas half.
-    let texel = vec2<f32>(globals.shadow_params.x, globals.shadow_params.y) * 2.8;
+    // 12-tap rotated Poisson-disk PCF (no atlas seam needed with dedicated cascade textures)
+    let texel = globals.sky_horizon.w * 2.8;
     let ca = cos(angle);
     let sa = sin(angle);
     let disk = array<vec2<f32>, 12>(
@@ -207,16 +198,11 @@ fn sample_cascade(proj: vec3<f32>, cascade_idx: f32, n_dot_l: f32, angle: f32, b
         vec2<f32>( 0.507,  0.064), vec2<f32>( 0.896,  0.412),
         vec2<f32>(-0.322, -0.933), vec2<f32>(-0.792, -0.598),
     );
-    let cuv0 = vec2<f32>(clamp(uv.x, u_min, u_max), clamp(uv.y, v_min, v_max));
-    var sum = textureSampleCompareLevel(shadow_map, shadow_sampler, cuv0, depth);
+    var sum = textureSampleCompareLevel(map, shadow_sampler, uv, depth);
     for (var i = 0; i < 12; i++) {
         let d = disk[i];
         let rot = vec2<f32>(d.x * ca - d.y * sa, d.x * sa + d.y * ca) * texel;
-        let suv = vec2<f32>(
-            clamp(uv.x + rot.x, u_min, u_max),
-            clamp(uv.y + rot.y, v_min, v_max),
-        );
-        sum += textureSampleCompareLevel(shadow_map, shadow_sampler, suv, depth);
+        sum += textureSampleCompareLevel(map, shadow_sampler, uv + rot, depth);
     }
     return sum / 13.0;
 }
@@ -227,15 +213,15 @@ fn sample_shadow_csm(world_pos: vec3<f32>, n_dot_l: f32, frag_xy: vec2<f32>) -> 
     let proj0 = p0.xyz / p0.w;
     let edge0 = max(abs(proj0.x), abs(proj0.y));
     if (edge0 <= 0.84) {
-        return sample_cascade(proj0, 0.0, n_dot_l, angle, 1.0);
+        return sample_depth_pcf(shadow_map_0, proj0, n_dot_l, angle, 1.0);
     }
     let p1 = globals.light_view_proj_1 * vec4<f32>(world_pos, 1.0);
     let proj1 = p1.xyz / p1.w;
-    let s1 = sample_cascade(proj1, 1.0, n_dot_l, angle, 1.8);
+    let s1 = sample_depth_pcf(shadow_map_1, proj1, n_dot_l, angle, 1.8);
     if (edge0 >= 0.96) {
         return s1;
     }
-    let s0 = sample_cascade(proj0, 0.0, n_dot_l, angle, 1.0);
+    let s0 = sample_depth_pcf(shadow_map_0, proj0, n_dot_l, angle, 1.0);
     let t = smoothstep(0.84, 0.96, edge0);
     return mix(s0, s1, t);
 }

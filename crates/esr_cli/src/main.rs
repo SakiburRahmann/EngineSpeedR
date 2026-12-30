@@ -85,10 +85,30 @@ enum Command {
         ticks: u64,
         #[arg(long)]
         quality: Option<String>,
+        #[arg(long, default_value_t = 1.0)]
+        scale: f32,
         #[arg(long, allow_hyphen_values = true)]
         cam_pos: Option<String>,
         #[arg(long, allow_hyphen_values = true)]
         cam_target: Option<String>,
+    },
+    /// Benchmark real steady-state GPU FPS and frame times (warm pipelines, zero readback)
+    Bench {
+        scene: PathBuf,
+        #[arg(long, default_value_t = 1280)]
+        width: u32,
+        #[arg(long, default_value_t = 720)]
+        height: u32,
+        #[arg(long, default_value_t = 15)]
+        warmup: u32,
+        #[arg(long, default_value_t = 90)]
+        frames: u32,
+        #[arg(long, default_value_t = 0)]
+        ticks: u64,
+        #[arg(long)]
+        quality: Option<String>,
+        #[arg(long, default_value_t = 1.0)]
+        scale: f32,
     },
     /// Start built-in native JSON-RPC 2.0 server over stdio for AI agents
     Serve { scene: PathBuf },
@@ -231,7 +251,7 @@ fn main() -> Result<()> {
             let hit = phys.raycast(&world, parse_vec3(&origin)?, parse_vec3(&dir)?, max_dist);
             println!("{}", serde_json::to_string_pretty(&json!({ "hit": hit }))?);
         }
-        Command::Screenshot { scene, output, width, height, ticks, quality, cam_pos, cam_target } => {
+        Command::Screenshot { scene, output, width, height, ticks, quality, scale, cam_pos, cam_target } => {
             let mut world = EngineWorld::load_scene(&scene)?;
             let q = match quality.as_deref() {
                 Some(s) => QualityPreset::parse(s)?,
@@ -250,6 +270,7 @@ fn main() -> Result<()> {
             }
             let start = std::time::Instant::now();
             let mut ctx = HeadlessContext::new(width, height, q)?;
+            ctx.renderer.set_render_scale(&ctx.device, scale);
             let stats = ctx.render_to_png(&mut world, &output)?;
             let render_ms = start.elapsed().as_secs_f64() * 1000.0;
             println!(
@@ -268,6 +289,29 @@ fn main() -> Result<()> {
                     "state_hash": world.state_hash()
                 }))?
             );
+        }
+        Command::Bench { scene, width, height, warmup, frames, ticks, quality, scale } => {
+            let mut world = EngineWorld::load_scene(&scene)?;
+            let q = match quality.as_deref() {
+                Some(s) => QualityPreset::parse(s)?,
+                None => world.environment.quality,
+            };
+            world.environment.quality = q;
+            if ticks > 0 {
+                let mut phys = PhysicsWorld::from_engine_world(&mut world);
+                let sp = world.metadata.script.as_deref().map(|s| ScriptRuntime::resolve_script_path(&scene, s));
+                let mut sc = ScriptRuntime::new(sp)?;
+                for _ in 0..ticks {
+                    sc.run_tick(&mut world, &mut phys);
+                    phys.step(&mut world);
+                    world.audio_queue.clear();
+                    world.input.end_frame();
+                }
+            }
+            let mut ctx = HeadlessContext::new(width, height, q)?;
+            ctx.renderer.set_render_scale(&ctx.device, scale);
+            let report = ctx.benchmark(&mut world, warmup, frames);
+            println!("{}", serde_json::to_string_pretty(&report)?);
         }
         Command::Serve { scene } => {
             rpc::serve_stdio(scene)?;

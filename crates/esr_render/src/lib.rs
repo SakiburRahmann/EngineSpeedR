@@ -26,10 +26,14 @@ const AA_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const INITIAL_INSTANCE_CAP: usize = 4096;
 const INSTANCE_SHRINK_IDLE_FRAMES: u32 = 300;
 const MESH_BOX: u32 = 0;
-const MESH_SPHERE: u32 = 1;
-const MESH_CYLINDER: u32 = 2;
-const MESH_PLANE: u32 = 3;
-const FIRST_GLTF_MESH_ID: u32 = 4;
+const MESH_SPHERE_LOD0: u32 = 1;
+const MESH_SPHERE_LOD1: u32 = 2;
+const MESH_SPHERE_LOD2: u32 = 3;
+const MESH_CYL_LOD0: u32 = 4;
+const MESH_CYL_LOD1: u32 = 5;
+const MESH_CYL_LOD2: u32 = 6;
+const MESH_PLANE: u32 = 7;
+const FIRST_GLTF_MESH_ID: u32 = 8;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct RenderStats {
@@ -44,6 +48,8 @@ pub struct RenderStats {
     pub bloom_enabled: bool,
     pub aa_mode: String,
     pub csm_cascades: u32,
+    pub csm_far_skipped: bool,
+    pub render_scale: f32,
     pub mesh_cache_bytes: usize,
 }
 
@@ -268,6 +274,19 @@ fn cascade_res_for_quality(q: QualityPreset) -> u32 {
     }
 }
 
+/// Screen-space coverage LOD selector (0 = full, 1 = mid ~4x fewer tris, 2 = far ~13x fewer tris).
+pub fn select_mesh_lod(dist: f32, world_radius: f32, fov_rad: f32) -> u8 {
+    let half_tan = (fov_rad * 0.5).tan().max(0.05);
+    let proj_frac = (world_radius.max(0.05) * 2.0) / (dist.max(0.01) * 2.0 * half_tan);
+    if proj_frac >= 0.11 {
+        0
+    } else if proj_frac >= 0.045 {
+        1
+    } else {
+        2
+    }
+}
+
 pub fn default_backends() -> wgpu::Backends {
     if let Some(env_b) = wgpu::Backends::from_env() {
         return env_b;
@@ -285,6 +304,9 @@ pub struct Renderer {
     pub quality: QualityPreset,
     pub width: u32,
     pub height: u32,
+    pub render_scale: f32,
+    internal_w: u32,
+    internal_h: u32,
     pub color_format: wgpu::TextureFormat,
 
     frame_index: u64,
@@ -294,10 +316,17 @@ pub struct Renderer {
     shadow_global_bg: wgpu::BindGroup,
     global_bg: wgpu::BindGroup,
 
-    shadow_tex: wgpu::Texture,
-    shadow_view: wgpu::TextureView,
+    shadow_tex_0: wgpu::Texture,
+    shadow_view_0: wgpu::TextureView,
+    shadow_tex_1: wgpu::Texture,
+    shadow_view_1: wgpu::TextureView,
     shadow_sampler: wgpu::Sampler,
     cascade_res: u32,
+    last_far_focus: Vec3,
+    last_light_dir: Vec3,
+    last_far_vp: Mat4,
+    last_far_valid: bool,
+    far_shadow_age: u32,
 
     depth_tex: wgpu::Texture,
     depth_view: wgpu::TextureView,
@@ -335,8 +364,12 @@ pub struct Renderer {
     hud_pipeline: wgpu::RenderPipeline,
 
     box_mesh: GpuMesh,
-    sphere_mesh: GpuMesh,
-    cylinder_mesh: GpuMesh,
+    sphere_lod0: GpuMesh,
+    sphere_lod1: GpuMesh,
+    sphere_lod2: GpuMesh,
+    cylinder_lod0: GpuMesh,
+    cylinder_lod1: GpuMesh,
+    cylinder_lod2: GpuMesh,
     plane_mesh: GpuMesh,
     mesh_cache: LruByteCache<GpuMesh>,
 
@@ -402,7 +435,8 @@ impl Renderer {
             mapped_at_creation: false,
         });
 
-        let (shadow_tex, shadow_view) = create_shadow_atlas(device, cascade_res);
+        let (shadow_tex_0, shadow_view_0) = create_shadow_tex(device, "esr_csm_0", cascade_res);
+        let (shadow_tex_1, shadow_view_1) = create_shadow_tex(device, "esr_csm_1", cascade_res);
         let shadow_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("esr_shadow_sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -446,6 +480,16 @@ impl Renderer {
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
                     count: None,
@@ -517,7 +561,7 @@ impl Renderer {
                 resource: global_buf.as_entire_binding(),
             }],
         });
-        let global_bg = make_global_bg(device, &global_bgl, &global_buf, &shadow_view, &shadow_sampler);
+        let global_bg = make_global_bg(device, &global_bgl, &global_buf, &shadow_view_0, &shadow_view_1, &shadow_sampler);
 
         let shadow_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("esr_shadow_layout"),
@@ -833,16 +877,26 @@ impl Renderer {
             quality,
             width,
             height,
+            render_scale: 1.0,
+            internal_w: width,
+            internal_h: height,
             color_format,
             frame_index: 0,
             global_buf,
             global_bgl,
             shadow_global_bg,
             global_bg,
-            shadow_tex,
-            shadow_view,
+            shadow_tex_0,
+            shadow_view_0,
+            shadow_tex_1,
+            shadow_view_1,
             shadow_sampler,
             cascade_res,
+            last_far_focus: Vec3::ZERO,
+            last_light_dir: Vec3::ZERO,
+            last_far_vp: Mat4::IDENTITY,
+            last_far_valid: false,
+            far_shadow_age: 0,
             depth_tex,
             depth_view,
             hdr_tex,
@@ -876,8 +930,12 @@ impl Renderer {
             fxaa_pipeline,
             hud_pipeline,
             box_mesh: GpuMesh::upload(device, &build_unit_box()),
-            sphere_mesh: GpuMesh::upload(device, &build_unit_sphere(28, 44)),
-            cylinder_mesh: GpuMesh::upload(device, &build_unit_cylinder(44)),
+            sphere_lod0: GpuMesh::upload(device, &build_unit_sphere(28, 44)),
+            sphere_lod1: GpuMesh::upload(device, &build_unit_sphere(14, 22)),
+            sphere_lod2: GpuMesh::upload(device, &build_unit_sphere(8, 12)),
+            cylinder_lod0: GpuMesh::upload(device, &build_unit_cylinder(44)),
+            cylinder_lod1: GpuMesh::upload(device, &build_unit_cylinder(20)),
+            cylinder_lod2: GpuMesh::upload(device, &build_unit_cylinder(10)),
             plane_mesh: GpuMesh::upload(device, &build_unit_plane()),
             mesh_cache: LruByteCache::new(mesh_budget),
             instance_buf,
@@ -905,27 +963,26 @@ impl Renderer {
         }
     }
 
-    pub fn resize(&mut self, device: &wgpu::Device, width: u32, height: u32) {
-        if width == 0 || height == 0 {
-            return;
-        }
-        self.width = width;
-        self.height = height;
-        let (dt, dv) = create_depth_tex(device, width, height);
+    fn recreate_internal_targets(&mut self, device: &wgpu::Device) {
+        let rw = ((self.width as f32) * self.render_scale).round().max(1.0) as u32;
+        let rh = ((self.height as f32) * self.render_scale).round().max(1.0) as u32;
+        self.internal_w = rw;
+        self.internal_h = rh;
+        let (dt, dv) = create_depth_tex(device, rw, rh);
         self.depth_tex = dt;
         self.depth_view = dv;
-        let (ht, hv) = create_hdr_tex(device, "esr_hdr", width, height);
+        let (ht, hv) = create_hdr_tex(device, "esr_hdr", rw, rh);
         self.hdr_tex = ht;
         self.hdr_view = hv;
-        let bw = (width / 2).max(1);
-        let bh = (height / 2).max(1);
+        let bw = (rw / 2).max(1);
+        let bh = (rh / 2).max(1);
         let (at, av) = create_hdr_tex(device, "esr_bloom_a", bw, bh);
         self.bloom_a_tex = at;
         self.bloom_a_view = av;
         let (bt, bv) = create_hdr_tex(device, "esr_bloom_b", bw, bh);
         self.bloom_b_tex = bt;
         self.bloom_b_view = bv;
-        let (atx, avx) = create_aa_tex(device, width, height);
+        let (atx, avx) = create_aa_tex(device, rw, rh);
         self.aa_tex = atx;
         self.aa_view = avx;
 
@@ -936,21 +993,44 @@ impl Renderer {
         self.post_fxaa_bg = make_post_bg(device, &self.post_bgl, &self.post_comp_buf, &self.aa_view, &self.bloom_a_view, &self.linear_sampler);
     }
 
+    pub fn set_render_scale(&mut self, device: &wgpu::Device, scale: f32) {
+        let clamped = scale.clamp(0.5, 1.0);
+        if (clamped - self.render_scale).abs() > 0.005 {
+            self.render_scale = clamped;
+            self.recreate_internal_targets(device);
+        }
+    }
+
+    pub fn resize(&mut self, device: &wgpu::Device, width: u32, height: u32) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        self.width = width;
+        self.height = height;
+        self.recreate_internal_targets(device);
+    }
+
     pub fn set_quality(&mut self, device: &wgpu::Device, quality: QualityPreset) {
         self.quality = quality;
         let new_res = cascade_res_for_quality(quality);
         if new_res != self.cascade_res {
             self.cascade_res = new_res;
-            let (t, v) = create_shadow_atlas(device, new_res);
-            self.shadow_tex = t;
-            self.shadow_view = v;
-            self.global_bg = make_global_bg(device, &self.global_bgl, &self.global_buf, &self.shadow_view, &self.shadow_sampler);
+            let (t0, v0) = create_shadow_tex(device, "esr_csm_0", new_res);
+            let (t1, v1) = create_shadow_tex(device, "esr_csm_1", new_res);
+            self.shadow_tex_0 = t0;
+            self.shadow_view_0 = v0;
+            self.shadow_tex_1 = t1;
+            self.shadow_view_1 = v1;
+            self.last_far_valid = false;
+            self.global_bg = make_global_bg(device, &self.global_bgl, &self.global_buf, &self.shadow_view_0, &self.shadow_view_1, &self.shadow_sampler);
         }
     }
 
     pub fn reset_scene_caches(&mut self) {
         self.mesh_cache.clear();
         self.low_usage_frames = 0;
+        self.last_far_valid = false;
+        self.far_shadow_age = 0;
     }
 
     fn ensure_instance_buf(&mut self, device: &wgpu::Device, needed: usize) {
@@ -1004,8 +1084,12 @@ impl Renderer {
     fn resolve_mesh_by_id(&self, mesh_id: u32) -> Option<&GpuMesh> {
         match mesh_id {
             MESH_BOX => Some(&self.box_mesh),
-            MESH_SPHERE => Some(&self.sphere_mesh),
-            MESH_CYLINDER => Some(&self.cylinder_mesh),
+            MESH_SPHERE_LOD0 => Some(&self.sphere_lod0),
+            MESH_SPHERE_LOD1 => Some(&self.sphere_lod1),
+            MESH_SPHERE_LOD2 => Some(&self.sphere_lod2),
+            MESH_CYL_LOD0 => Some(&self.cylinder_lod0),
+            MESH_CYL_LOD1 => Some(&self.cylinder_lod1),
+            MESH_CYL_LOD2 => Some(&self.cylinder_lod2),
             MESH_PLANE => Some(&self.plane_mesh),
             id => {
                 let idx = (id - FIRST_GLTF_MESH_ID) as usize;
@@ -1039,8 +1123,22 @@ impl Renderer {
 
         let to_light = (-Vec3::from_array(world.light.direction)).normalize_or(Vec3::new(0.4, 0.85, 0.35).normalize());
         let csm = compute_csm_matrices(to_light, cam_target, forward, self.cascade_res);
-        let atlas_w = (self.cascade_res * 2) as f32;
-        let atlas_h = self.cascade_res as f32;
+        let cs_f = self.cascade_res as f32;
+        let fwd_xz = Vec3::new(forward.x, 0.0, forward.z).normalize_or(Vec3::ZERO);
+        let far_focus = cam_target + fwd_xz * 10.0;
+        let update_c1 = !self.last_far_valid
+            || far_focus.distance(self.last_far_focus) > 1.2
+            || to_light.dot(self.last_light_dir) < 0.999
+            || self.far_shadow_age >= 3;
+        if update_c1 {
+            self.last_far_focus = far_focus;
+            self.last_light_dir = to_light;
+            self.last_far_vp = csm.far;
+            self.last_far_valid = true;
+            self.far_shadow_age = 0;
+        } else {
+            self.far_shadow_age += 1;
+        }
 
         // Select nearest 16 active dynamic PointLights to the camera (reusing scratch buffer)
         self.scratch_pl_candidates.clear();
@@ -1082,8 +1180,8 @@ impl Renderer {
             view_proj: view_proj.to_cols_array_2d(),
             inv_view_proj: inv_view_proj.to_cols_array_2d(),
             light_view_proj_0: csm.near.to_cols_array_2d(),
-            light_view_proj_1: csm.far.to_cols_array_2d(),
-            shadow_params: [1.0 / atlas_w, 1.0 / atlas_h, csm.near_extent, csm.far_extent],
+            light_view_proj_1: self.last_far_vp.to_cols_array_2d(),
+            shadow_params: [1.0 / cs_f, 1.0 / cs_f, csm.near_extent, csm.far_extent],
             camera_pos: [cam_pos.x, cam_pos.y, cam_pos.z, 1.0],
             camera_right: [right.x, right.y, right.z, 0.0],
             camera_up: [up.x, up.y, up.z, 0.0],
@@ -1092,7 +1190,7 @@ impl Renderer {
             ambient_sky: [asky[0], asky[1], asky[2], world.light.ambient_intensity],
             ambient_ground: [agnd[0], agnd[1], agnd[2], world.environment.exposure],
             sky_zenith: [szen[0], szen[1], szen[2], world.environment.fog_density],
-            sky_horizon: [shor[0], shor[1], shor[2], 1.0 / atlas_h],
+            sky_horizon: [shor[0], shor[1], shor[2], 1.0 / cs_f],
             fog_color: [fogc[0], fogc[1], fogc[2], pl_count as f32],
             point_lights: pl_gpu,
         };
@@ -1129,7 +1227,7 @@ impl Renderer {
                 let in_camera = bound_r >= 25.0 || sphere_in_frustum(&frustum, tf.position, bound_r);
                 let dist_focus = tf.position.distance(cam_target);
                 let in_c0 = !skip_shadow && dist_focus <= near_r + bound_r;
-                let in_c1 = !skip_shadow && dist_focus <= far_r + bound_r;
+                let in_c1 = update_c1 && !skip_shadow && dist_focus <= far_r + bound_r;
 
                 if !in_camera {
                     culled += 1;
@@ -1138,12 +1236,32 @@ impl Renderer {
                     }
                 }
 
-                let mesh_id = match shape {
-                    MeshShape::Box { .. } => MESH_BOX,
-                    MeshShape::Sphere { .. } => MESH_SPHERE,
-                    MeshShape::Cylinder { .. } => MESH_CYLINDER,
-                    MeshShape::Plane { .. } => MESH_PLANE,
-                    MeshShape::Gltf { path } => self.intern_gltf_id(path),
+                let cam_dist = tf.position.distance(cam_pos);
+                let fov_rad = world.camera.fov_deg.to_radians();
+                let lod = select_mesh_lod(cam_dist, bound_r, fov_rad);
+                let (main_mesh_id, c0_mesh_id, c1_mesh_id) = match shape {
+                    MeshShape::Box { .. } => (MESH_BOX, MESH_BOX, MESH_BOX),
+                    MeshShape::Sphere { .. } => {
+                        let m = match lod {
+                            0 => MESH_SPHERE_LOD0,
+                            1 => MESH_SPHERE_LOD1,
+                            _ => MESH_SPHERE_LOD2,
+                        };
+                        (m, MESH_SPHERE_LOD1, MESH_SPHERE_LOD2)
+                    }
+                    MeshShape::Cylinder { .. } => {
+                        let m = match lod {
+                            0 => MESH_CYL_LOD0,
+                            1 => MESH_CYL_LOD1,
+                            _ => MESH_CYL_LOD2,
+                        };
+                        (m, MESH_CYL_LOD1, MESH_CYL_LOD2)
+                    }
+                    MeshShape::Plane { .. } => (MESH_PLANE, MESH_PLANE, MESH_PLANE),
+                    MeshShape::Gltf { path } => {
+                        let id = self.intern_gltf_id(path);
+                        (id, id, id)
+                    }
                 };
 
                 let model = tf.matrix() * Mat4::from_scale(s);
@@ -1164,13 +1282,13 @@ impl Renderer {
                 };
 
                 if in_camera {
-                    self.scratch_main.push((mesh_id, inst));
+                    self.scratch_main.push((main_mesh_id, inst));
                 }
                 if in_c0 {
-                    self.scratch_c0.push((mesh_id, inst));
+                    self.scratch_c0.push((c0_mesh_id, inst));
                 }
                 if in_c1 {
-                    self.scratch_c1.push((mesh_id, inst));
+                    self.scratch_c1.push((c1_mesh_id, inst));
                 }
             }
         }
@@ -1207,14 +1325,13 @@ impl Renderer {
         let mut draw_calls = 0usize;
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("esr_frame_enc") });
 
-        // 1. Single-pass 2-Cascade CSM Shadow Atlas (left half = near, right half = far)
+        // 1. 2-Cascade CSM Shadows (dedicated textures -> true temporal far-cascade skipping!)
         {
-            let cs = self.cascade_res;
             let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("esr_csm_shadow_pass"),
+                label: Some("esr_csm_shadow_0"),
                 color_attachments: &[],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &self.shadow_view,
+                    view: &self.shadow_view_0,
                     depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
                     stencil_ops: None,
                 }),
@@ -1222,10 +1339,6 @@ impl Renderer {
                 occlusion_query_set: None,
             });
             rp.set_bind_group(0, &self.shadow_global_bg, &[]);
-
-            // Cascade 0 (near 16m)
-            rp.set_viewport(0.0, 0.0, cs as f32, cs as f32, 0.0, 1.0);
-            rp.set_scissor_rect(0, 0, cs, cs);
             rp.set_pipeline(&self.shadow_pipeline_0);
             for batch in &self.scratch_c0_batches {
                 if let Some(mesh) = self.resolve_mesh_by_id(batch.mesh_id) {
@@ -1238,10 +1351,20 @@ impl Renderer {
                     draw_calls += 1;
                 }
             }
-
-            // Cascade 1 (far 56m)
-            rp.set_viewport(cs as f32, 0.0, cs as f32, cs as f32, 0.0, 1.0);
-            rp.set_scissor_rect(cs, 0, cs, cs);
+        }
+        if update_c1 {
+            let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("esr_csm_shadow_1"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.shadow_view_1,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            rp.set_bind_group(0, &self.shadow_global_bg, &[]);
             rp.set_pipeline(&self.shadow_pipeline_1);
             for batch in &self.scratch_c1_batches {
                 if let Some(mesh) = self.resolve_mesh_by_id(batch.mesh_id) {
@@ -1312,11 +1435,18 @@ impl Renderer {
 
         // 3. Fast Half-Res Bloom Pass (Medium / High)
         let bloom_enabled = self.quality.bloom_enabled() && world.environment.bloom_strength > 0.001;
-        let bw = (self.width / 2).max(1) as f32;
-        let bh = (self.height / 2).max(1) as f32;
+        let rw_f = self.internal_w as f32;
+        let rh_f = self.internal_h as f32;
+        let bw = (self.internal_w / 2).max(1) as f32;
+        let bh = (self.internal_h / 2).max(1) as f32;
+        let cas_strength = if self.render_scale < 0.99 {
+            ((1.0 - self.render_scale) * 1.65).clamp(0.25, 0.75)
+        } else {
+            0.0
+        };
         let bright_u = PostUniform {
             params: [world.environment.exposure, world.environment.bloom_strength, world.environment.bloom_threshold, 0.0],
-            texel: [1.0 / (self.width as f32), 1.0 / (self.height as f32), 0.0, 0.0],
+            texel: [1.0 / rw_f, 1.0 / rh_f, 0.0, 0.0],
         };
         let blur_h_u = PostUniform {
             params: [world.environment.exposure, world.environment.bloom_strength, world.environment.bloom_threshold, 1.0],
@@ -1333,7 +1463,7 @@ impl Renderer {
                 world.environment.bloom_threshold,
                 0.0,
             ],
-            texel: [1.0 / (self.width as f32), 1.0 / (self.height as f32), 0.0, 0.0],
+            texel: [1.0 / rw_f, 1.0 / rh_f, cas_strength, 0.0],
         };
         queue.write_buffer(&self.post_bright_buf, 0, bytemuck::bytes_of(&bright_u));
         queue.write_buffer(&self.post_blur_h_buf, 0, bytemuck::bytes_of(&blur_h_u));
@@ -1400,6 +1530,8 @@ impl Renderer {
             bloom_enabled,
             aa_mode: if fxaa_enabled { "fxaa".to_string() } else { "none".to_string() },
             csm_cascades: 2,
+            csm_far_skipped: !update_c1,
+            render_scale: self.render_scale,
             mesh_cache_bytes: self.mesh_cache.used_bytes(),
         }
     }
@@ -1510,11 +1642,11 @@ fn create_instance_buf(device: &wgpu::Device, cap: usize) -> wgpu::Buffer {
     })
 }
 
-fn create_shadow_atlas(device: &wgpu::Device, cascade_res: u32) -> (wgpu::Texture, wgpu::TextureView) {
+fn create_shadow_tex(device: &wgpu::Device, label: &str, cascade_res: u32) -> (wgpu::Texture, wgpu::TextureView) {
     let tex = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("esr_csm_shadow_atlas"),
+        label: Some(label),
         size: wgpu::Extent3d {
-            width: cascade_res * 2,
+            width: cascade_res,
             height: cascade_res,
             depth_or_array_layers: 1,
         },
@@ -1578,7 +1710,8 @@ fn make_global_bg(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
     buf: &wgpu::Buffer,
-    shadow_view: &wgpu::TextureView,
+    shadow_view_0: &wgpu::TextureView,
+    shadow_view_1: &wgpu::TextureView,
     shadow_sampler: &wgpu::Sampler,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1586,8 +1719,9 @@ fn make_global_bg(
         layout,
         entries: &[
             wgpu::BindGroupEntry { binding: 0, resource: buf.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(shadow_view) },
-            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(shadow_sampler) },
+            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(shadow_view_0) },
+            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(shadow_view_1) },
+            wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(shadow_sampler) },
         ],
     })
 }
@@ -1655,5 +1789,13 @@ mod tests {
     fn object_instance_is_compact_and_16_byte_aligned() {
         assert_eq!(std::mem::size_of::<ObjectInstance>(), 160);
         assert_eq!(std::mem::size_of::<ObjectInstance>() % 16, 0);
+    }
+
+    #[test]
+    fn screen_space_lod_selects_expected_tiers() {
+        let fov = 54.0_f32.to_radians();
+        assert_eq!(select_mesh_lod(4.0, 1.0, fov), 0);
+        assert_eq!(select_mesh_lod(25.0, 1.0, fov), 1);
+        assert_eq!(select_mesh_lod(90.0, 1.0, fov), 2);
     }
 }
