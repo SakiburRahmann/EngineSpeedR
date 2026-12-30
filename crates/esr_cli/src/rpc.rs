@@ -108,6 +108,7 @@ fn dispatch(
             for _ in 0..ticks {
                 scripts.run_tick(world, physics);
                 physics.step(world);
+                world.audio_queue.clear();
                 world.input.end_frame();
             }
             let after = world.state_hash();

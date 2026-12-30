@@ -335,11 +335,13 @@ impl PhysicsWorld {
                         .get::<Name>(e2)
                         .map(|n| n.0.clone())
                         .unwrap_or_default();
-                    world.collision_events.push(CollisionEvent {
-                        a: n1,
-                        b: n2,
-                        sensor: flags.contains(CollisionEventFlags::SENSOR),
-                    });
+                    if world.collision_events.len() < 1024 {
+                        world.collision_events.push(CollisionEvent {
+                            a: n1,
+                            b: n2,
+                            sensor: flags.contains(CollisionEventFlags::SENSOR),
+                        });
+                    }
                 }
             }
         }

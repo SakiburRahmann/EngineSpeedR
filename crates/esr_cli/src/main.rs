@@ -63,9 +63,9 @@ enum Command {
     /// Cast a physics ray and report hit entity, distance, point, and normal
     Raycast {
         scene: PathBuf,
-        #[arg(long, default_value = "0,10,0")]
+        #[arg(long, allow_hyphen_values = true, default_value = "0,10,0")]
         origin: String,
-        #[arg(long, default_value = "0,-1,0")]
+        #[arg(long, allow_hyphen_values = true, default_value = "0,-1,0")]
         dir: String,
         #[arg(long, default_value_t = 100.0)]
         max_dist: f32,
@@ -85,9 +85,9 @@ enum Command {
         ticks: u64,
         #[arg(long)]
         quality: Option<String>,
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         cam_pos: Option<String>,
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         cam_target: Option<String>,
     },
     /// Start built-in native JSON-RPC 2.0 server over stdio for AI agents
@@ -130,6 +130,7 @@ fn main() -> Result<()> {
                 for _ in 0..ticks {
                     sc.run_tick(&mut world, &mut phys);
                     phys.step(&mut world);
+                    world.audio_queue.clear();
                     world.input.end_frame();
                 }
             }
@@ -145,6 +146,7 @@ fn main() -> Result<()> {
             for _ in 0..ticks {
                 sc.run_tick(&mut world, &mut phys);
                 phys.step(&mut world);
+                world.audio_queue.clear();
                 world.input.end_frame();
             }
             let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
@@ -195,6 +197,7 @@ fn main() -> Result<()> {
                 }
                 sc.run_tick(&mut world, &mut phys);
                 phys.step(&mut world);
+                world.audio_queue.clear();
                 world.input.end_frame();
             }
             let sim_ms = start.elapsed().as_secs_f64() * 1000.0;

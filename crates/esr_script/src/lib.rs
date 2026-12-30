@@ -84,6 +84,9 @@ impl ScriptRuntime {
         let mut engine = Engine::new();
         engine.set_max_operations(250_000);
         engine.set_max_expr_depths(64, 32);
+        engine.set_max_call_levels(32);
+        engine.set_max_string_size(65_536);
+        engine.set_max_array_size(4_096);
 
         // --- Time & Input ---
         {
@@ -609,7 +612,9 @@ impl ScriptRuntime {
             world.particles.burst(origin, count, color, speed, size, life, grav);
         }
         for ev in c.sfx.drain(..) {
-            world.audio_queue.push(ev);
+            if world.audio_queue.len() < 256 {
+                world.audio_queue.push(ev);
+            }
         }
         for (id, text, x, y, scale, color) in c.hud_texts.drain(..) {
             world.hud.set_text(&id, text, x, y, scale, color);
@@ -679,5 +684,32 @@ mod tests {
         let _ = std::fs::remove_file(&p);
         assert_eq!(w.vars.numbers.get("score").copied(), Some(42.0));
         assert_eq!(w.vars.numbers.get("ticked").copied(), Some(1.0));
+    }
+
+    #[test]
+    fn audio_queue_is_capped_and_rhai_blocks_runaway_arrays() {
+        let p = temp_script(
+            "caps",
+            "fn on_init() {}
+fn on_tick() { for i in 0..400 { play_sfx(\"jump\"); } }",
+        );
+        let mut w = EngineWorld::from_scene(&SceneFile::default()).unwrap();
+        let mut phys = PhysicsWorld::from_engine_world(&mut w);
+        let mut rt = ScriptRuntime::new(Some(p.clone())).unwrap();
+        rt.run_tick(&mut w, &mut phys);
+        let _ = std::fs::remove_file(&p);
+        assert_eq!(w.audio_queue.len(), 256);
+
+        let p2 = temp_script(
+            "oom",
+            "fn on_init() {}
+fn on_tick() { let a = []; for i in 0..5000 { a += i; } }",
+        );
+        let mut w2 = EngineWorld::from_scene(&SceneFile::default()).unwrap();
+        let mut phys2 = PhysicsWorld::from_engine_world(&mut w2);
+        let mut rt2 = ScriptRuntime::new(Some(p2.clone())).unwrap();
+        rt2.run_tick(&mut w2, &mut phys2);
+        let _ = std::fs::remove_file(&p2);
+        assert!(rt2.last_error.is_some());
     }
 }

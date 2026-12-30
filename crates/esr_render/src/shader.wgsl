@@ -6,33 +6,25 @@ struct PointLightGpu {
 struct GlobalUniform {
     view_proj: mat4x4<f32>,
     inv_view_proj: mat4x4<f32>,
-    light_view_proj: mat4x4<f32>,
+    light_view_proj_0: mat4x4<f32>, // CSM cascade 0 (near)
+    light_view_proj_1: mat4x4<f32>, // CSM cascade 1 (far)
+    shadow_params: vec4<f32>,       // x = 1/atlas_w, y = 1/atlas_h, z = near_ext, w = far_ext
     camera_pos: vec4<f32>,
     camera_right: vec4<f32>,
     camera_up: vec4<f32>,
-    light_dir: vec4<f32>,       // xyz = direction TOWARD sun, w = pcf_enabled
-    light_color: vec4<f32>,     // xyz = linear color, w = intensity
-    ambient_sky: vec4<f32>,     // xyz = linear color, w = ambient intensity
-    ambient_ground: vec4<f32>,  // xyz = linear color, w = exposure
-    sky_zenith: vec4<f32>,      // xyz = linear color, w = fog density
-    sky_horizon: vec4<f32>,     // xyz = linear color, w = shadow_texel_size
-    fog_color: vec4<f32>,       // xyz = linear color, w = point_light_count
+    light_dir: vec4<f32>,           // xyz = direction TOWARD sun, w = pcf_enabled
+    light_color: vec4<f32>,         // xyz = linear color, w = intensity
+    ambient_sky: vec4<f32>,         // xyz = linear color, w = ambient intensity
+    ambient_ground: vec4<f32>,      // xyz = linear color, w = exposure
+    sky_zenith: vec4<f32>,          // xyz = linear color, w = fog density
+    sky_horizon: vec4<f32>,         // xyz = linear color, w = 1/cascade_res
+    fog_color: vec4<f32>,           // xyz = linear color, w = point_light_count
     point_lights: array<PointLightGpu, 16>,
-};
-
-struct ObjectUniform {
-    model: mat4x4<f32>,
-    normal_mat: mat4x4<f32>,
-    base_color: vec4<f32>,      // xyz = linear albedo, w = metallic
-    emissive: vec4<f32>,        // xyz = linear emissive * strength, w = roughness
-    checker: vec4<f32>,         // xyz = linear checker color 2, w = checker_scale (>0 enables)
 };
 
 @group(0) @binding(0) var<uniform> globals: GlobalUniform;
 @group(0) @binding(1) var shadow_map: texture_depth_2d;
 @group(0) @binding(2) var shadow_sampler: sampler_comparison;
-
-@group(1) @binding(0) var<uniform> obj: ObjectUniform;
 
 struct VertexIn {
     @location(0) pos: vec3<f32>,
@@ -40,35 +32,68 @@ struct VertexIn {
     @location(2) uv: vec2<f32>,
 };
 
+struct ShadowInstanceIn {
+    @location(3) m0: vec4<f32>,
+    @location(4) m1: vec4<f32>,
+    @location(5) m2: vec4<f32>,
+    @location(6) m3: vec4<f32>,
+};
+
+struct InstanceIn {
+    @location(3) m0: vec4<f32>,
+    @location(4) m1: vec4<f32>,
+    @location(5) m2: vec4<f32>,
+    @location(6) m3: vec4<f32>,
+    @location(7) n0: vec4<f32>,
+    @location(8) n1: vec4<f32>,
+    @location(9) n2: vec4<f32>,
+    @location(10) base_color: vec4<f32>, // xyz = linear albedo, w = metallic
+    @location(11) emissive: vec4<f32>,   // xyz = linear emissive * strength, w = roughness
+    @location(12) checker: vec4<f32>,    // xyz = linear checker color 2, w = checker_scale (>0 enables)
+};
+
 struct VertexOut {
     @builtin(position) clip_pos: vec4<f32>,
     @location(0) world_pos: vec3<f32>,
     @location(1) world_normal: vec3<f32>,
     @location(2) uv: vec2<f32>,
-    @location(3) shadow_pos: vec4<f32>,
+    @location(3) @interpolate(flat) base_color: vec4<f32>,
+    @location(4) @interpolate(flat) emissive: vec4<f32>,
+    @location(5) @interpolate(flat) checker: vec4<f32>,
 };
 
 @vertex
-fn vs_shadow(in: VertexIn) -> @builtin(position) vec4<f32> {
-    let world_pos = obj.model * vec4<f32>(in.pos, 1.0);
-    return globals.light_view_proj * world_pos;
+fn vs_shadow_0(in: VertexIn, inst: ShadowInstanceIn) -> @builtin(position) vec4<f32> {
+    let model = mat4x4<f32>(inst.m0, inst.m1, inst.m2, inst.m3);
+    let world_pos = model * vec4<f32>(in.pos, 1.0);
+    return globals.light_view_proj_0 * world_pos;
 }
 
 @vertex
-fn vs_main(in: VertexIn) -> VertexOut {
+fn vs_shadow_1(in: VertexIn, inst: ShadowInstanceIn) -> @builtin(position) vec4<f32> {
+    let model = mat4x4<f32>(inst.m0, inst.m1, inst.m2, inst.m3);
+    let world_pos = model * vec4<f32>(in.pos, 1.0);
+    return globals.light_view_proj_1 * world_pos;
+}
+
+@vertex
+fn vs_main(in: VertexIn, inst: InstanceIn) -> VertexOut {
     var out: VertexOut;
-    let world_pos = obj.model * vec4<f32>(in.pos, 1.0);
+    let model = mat4x4<f32>(inst.m0, inst.m1, inst.m2, inst.m3);
+    let nmat = mat3x3<f32>(inst.n0.xyz, inst.n1.xyz, inst.n2.xyz);
+    let world_pos = model * vec4<f32>(in.pos, 1.0);
     out.clip_pos = globals.view_proj * world_pos;
     out.world_pos = world_pos.xyz;
-    out.world_normal = normalize((obj.normal_mat * vec4<f32>(in.normal, 0.0)).xyz);
+    out.world_normal = normalize(nmat * in.normal);
     out.uv = in.uv;
-    out.shadow_pos = globals.light_view_proj * world_pos;
+    out.base_color = inst.base_color;
+    out.emissive = inst.emissive;
+    out.checker = inst.checker;
     return out;
 }
 
 const PI: f32 = 3.14159265359;
 
-// Fast deterministic hash for subtle surface grain & Vogel-disk shadow rotation
 fn hash21(p: vec2<f32>) -> f32 {
     var p3 = fract(vec3<f32>(p.x, p.y, p.x) * 0.1031);
     p3 += dot(p3, p3.yzx + 33.33);
@@ -143,28 +168,35 @@ fn eval_pbr_light(
     let h_dot_v = max(dot(h, v), 0.0);
 
     let ndf = distribution_ggx(n_dot_h, roughness);
-    let geom = geometry_smith(n_dot_v, n_dot_l, roughness);
-    let fres = fresnel_schlick(h_dot_v, f0);
-    let spec = (ndf * geom * fres) / max(4.0 * n_dot_v * n_dot_l, 0.001);
-    let kd = (vec3<f32>(1.0) - fres) * (1.0 - metallic);
+    let g = geometry_smith(n_dot_v, n_dot_l, roughness);
+    let f = fresnel_schlick(h_dot_v, f0);
+    let spec = (ndf * g * f) / max(4.0 * n_dot_v * n_dot_l, 0.0001);
+    let kd = (vec3<f32>(1.0) - f) * (1.0 - metallic);
     return (kd * albedo / PI + spec) * radiance * n_dot_l;
 }
 
-// 16-tap Vogel-disk rotated PCF for silky soft shadow penumbras with minimal banding
-fn sample_shadow(shadow_pos: vec4<f32>, n_dot_l: f32, _frag_xy: vec2<f32>) -> f32 {
-    let proj = shadow_pos.xyz / shadow_pos.w;
-    let uv = vec2<f32>(proj.x * 0.5 + 0.5, -proj.y * 0.5 + 0.5);
-    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || proj.z < 0.0 || proj.z > 1.0) {
+fn sample_cascade(proj: vec3<f32>, cascade_idx: f32, n_dot_l: f32, angle: f32, bias_scale: f32) -> f32 {
+    let u_local = proj.x * 0.5 + 0.5;
+    let v_local = -proj.y * 0.5 + 0.5;
+    if (u_local < 0.0 || u_local > 1.0 || v_local < 0.0 || v_local > 1.0 || proj.z < 0.0 || proj.z > 1.0) {
         return 1.0;
     }
-    let bias = max(0.0018 * (1.0 - n_dot_l), 0.0006);
+    let half_min = cascade_idx * 0.5;
+    let pad_u = globals.shadow_params.x * 1.5;
+    let pad_v = globals.shadow_params.y * 1.5;
+    let u_min = half_min + pad_u;
+    let u_max = half_min + 0.5 - pad_u;
+    let v_min = pad_v;
+    let v_max = 1.0 - pad_v;
+    let uv = vec2<f32>(half_min + u_local * 0.5, v_local);
+    let bias = max(0.0016 * bias_scale * (1.0 - n_dot_l), 0.0005 * bias_scale);
     let depth = proj.z - bias;
     if (globals.light_dir.w < 0.5) {
-        return textureSampleCompareLevel(shadow_map, shadow_sampler, uv, depth);
+        let cuv = vec2<f32>(clamp(uv.x, u_min, u_max), clamp(uv.y, v_min, v_max));
+        return textureSampleCompareLevel(shadow_map, shadow_sampler, cuv, depth);
     }
-    // Fast 12-tap precomputed Poisson-disk PCF with single per-pixel rotation (silky soft penumbras, 0 trig inside loop)
-    let texel = globals.sky_horizon.w * 3.2;
-    let angle = hash21(_frag_xy * 0.5) * 6.2831853;
+    // 12-tap rotated Poisson-disk PCF clamped strictly inside this cascade's atlas half.
+    let texel = vec2<f32>(globals.shadow_params.x, globals.shadow_params.y) * 2.8;
     let ca = cos(angle);
     let sa = sin(angle);
     let disk = array<vec2<f32>, 12>(
@@ -175,13 +207,37 @@ fn sample_shadow(shadow_pos: vec4<f32>, n_dot_l: f32, _frag_xy: vec2<f32>) -> f3
         vec2<f32>( 0.507,  0.064), vec2<f32>( 0.896,  0.412),
         vec2<f32>(-0.322, -0.933), vec2<f32>(-0.792, -0.598),
     );
-    var sum = textureSampleCompareLevel(shadow_map, shadow_sampler, uv, depth);
+    let cuv0 = vec2<f32>(clamp(uv.x, u_min, u_max), clamp(uv.y, v_min, v_max));
+    var sum = textureSampleCompareLevel(shadow_map, shadow_sampler, cuv0, depth);
     for (var i = 0; i < 12; i++) {
         let d = disk[i];
         let rot = vec2<f32>(d.x * ca - d.y * sa, d.x * sa + d.y * ca) * texel;
-        sum += textureSampleCompareLevel(shadow_map, shadow_sampler, uv + rot, depth);
+        let suv = vec2<f32>(
+            clamp(uv.x + rot.x, u_min, u_max),
+            clamp(uv.y + rot.y, v_min, v_max),
+        );
+        sum += textureSampleCompareLevel(shadow_map, shadow_sampler, suv, depth);
     }
     return sum / 13.0;
+}
+
+fn sample_shadow_csm(world_pos: vec3<f32>, n_dot_l: f32, frag_xy: vec2<f32>) -> f32 {
+    let angle = hash21(frag_xy * 0.5) * 6.2831853;
+    let p0 = globals.light_view_proj_0 * vec4<f32>(world_pos, 1.0);
+    let proj0 = p0.xyz / p0.w;
+    let edge0 = max(abs(proj0.x), abs(proj0.y));
+    if (edge0 <= 0.84) {
+        return sample_cascade(proj0, 0.0, n_dot_l, angle, 1.0);
+    }
+    let p1 = globals.light_view_proj_1 * vec4<f32>(world_pos, 1.0);
+    let proj1 = p1.xyz / p1.w;
+    let s1 = sample_cascade(proj1, 1.0, n_dot_l, angle, 1.8);
+    if (edge0 >= 0.96) {
+        return s1;
+    }
+    let s0 = sample_cascade(proj0, 0.0, n_dot_l, angle, 1.0);
+    let t = smoothstep(0.84, 0.96, edge0);
+    return mix(s0, s1, t);
 }
 
 fn eval_sky(dir: vec3<f32>, include_sun: bool) -> vec3<f32> {
@@ -207,13 +263,12 @@ fn eval_sky(dir: vec3<f32>, include_sun: bool) -> vec3<f32> {
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let n_geom = normalize(in.world_normal);
-    let metallic = obj.base_color.w;
-    var roughness = clamp(obj.emissive.w, 0.04, 1.0);
-    let emissive = obj.emissive.xyz;
+    let metallic = in.base_color.w;
+    var roughness = clamp(in.emissive.w, 0.04, 1.0);
+    let emissive = in.emissive.xyz;
     let is_emissive = dot(emissive, emissive) > 0.05;
 
-    var albedo = obj.base_color.xyz;
-    // Triplanar-style subtle architectural grain so matte solids & tiles never look flat plastic
+    var albedo = in.base_color.xyz;
     let abs_n = abs(n_geom);
     var grain_uv = in.world_pos.xz;
     if (abs_n.x > abs_n.y && abs_n.x > abs_n.z) {
@@ -224,13 +279,12 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let micro_grain = fbm2(grain_uv * 2.6);
     let fine_grain = value_noise(grain_uv * 16.0);
 
-    if (obj.checker.w > 0.0) {
-        let s = obj.checker.w;
+    if (in.checker.w > 0.0) {
+        let s = in.checker.w;
         let cx = floor(in.world_pos.x * s);
         let cz = floor(in.world_pos.z * s);
         let pattern = ((cx + cz) % 2.0 + 2.0) % 2.0;
-        let base_col = mix(albedo, obj.checker.xyz, step(0.5, pattern));
-        // Anti-aliased tile grout seams with fwidth
+        let base_col = mix(albedo, in.checker.xyz, step(0.5, pattern));
         let fp = abs(fract(in.world_pos.xz * s) - 0.5);
         let fw = max(fwidth(in.world_pos.x * s), fwidth(in.world_pos.z * s));
         let grout = smoothstep(0.472 - fw, 0.494 + fw * 0.5, max(fp.x, fp.y));
@@ -255,13 +309,12 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let n_dot_l = max(dot(n_geom, l), 0.0);
     let f0 = mix(vec3<f32>(0.04), albedo, metallic);
 
-    // Directional sun + 9-tap tent-weighted PCF soft shadows
+    // Directional sun + 2-cascade CSM soft Poisson-disk PCF shadows
     let sun_rad = globals.light_color.xyz * globals.light_color.w;
-    let shadow = sample_shadow(in.shadow_pos, n_dot_l, in.clip_pos.xy);
+    let shadow = sample_shadow_csm(in.world_pos, n_dot_l, in.clip_pos.xy);
     var direct = eval_pbr_light(n_geom, v, l, sun_rad, albedo, metallic, roughness, f0) * shadow;
 
-    // Up to 16 dynamic Point Lights with soft spherical area-light falloff + wide GI color bleed
-    // (visibly illuminates inside sun shadows like real glowing energy sources / Lumen GI!)
+    // Nearest 16 dynamic Point Lights with soft spherical area-light falloff + localized GI bounce
     var indirect_bounce = vec3<f32>(0.0);
     let pl_count = i32(globals.fog_color.w);
     for (var i = 0; i < pl_count; i++) {
@@ -272,14 +325,11 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         if (dist < range) {
             let pl_dir = to_pl / max(dist, 0.001);
             let norm_d = dist / range;
-            // Smooth quartic window (Unreal Engine physical falloff) hits exact 0 at range
             let w = clamp(1.0 - norm_d * norm_d * norm_d * norm_d, 0.0, 1.0);
             let window = w * w;
-            // Soft area-light radius (0.85m) prevents tiny harsh pinpoints & spreads warm pools across tiles
             let atten = window / (dist * dist * 0.18 + 0.72);
             let rad = pl.color_intensity.xyz * pl.color_intensity.w * atten;
             direct += eval_pbr_light(n_geom, v, pl_dir, rad, albedo, metallic, roughness, f0);
-            // Tightened indirect diffuse bounce keeps warm glow local without bleeding through far walls
             let wrap = clamp((dot(n_geom, pl_dir) + 0.35) / 1.35, 0.0, 1.0);
             let near_falloff = clamp(1.0 - norm_d, 0.0, 1.0);
             let lift_albedo = max(albedo, vec3<f32>(0.06));
@@ -287,14 +337,11 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         }
     }
 
-    // Multi-bounce outdoor GI: cool blue sky irradiance + subtle warm sunlit ground bounce inside shadows
+    // Multi-bounce outdoor GI gated by sun elevation and ground tint
     let hemi = n_geom.y * 0.5 + 0.5;
     let sky_gi = mix(globals.ambient_ground.xyz * 1.15, globals.ambient_sky.xyz * 1.45, hemi);
-    let ambient_col = sky_gi;
-    // Soft contact AO only at vertical wall/pillar bases so open floors stay luminous
     let side_mask = clamp(1.0 - abs(n_geom.y), 0.0, 1.0);
     let contact_ao = mix(1.0, mix(0.74, 1.0, smoothstep(-0.05, 0.90, in.world_pos.y)), side_mask);
-    // Warm sunlight reflected upward off the floor onto vertical walls & undersides, gated by sun elevation & ground tint
     let sun_elev = clamp(l.y, 0.0, 1.0);
     let bounce_dir = clamp(0.65 - n_geom.y * 0.45, 0.0, 1.0);
     let ground_tint = mix(vec3<f32>(0.35), clamp(globals.ambient_ground.xyz * 2.2, vec3<f32>(0.0), vec3<f32>(1.0)), 0.65);
@@ -307,22 +354,19 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
 
     let env_fres = fresnel_schlick_roughness(n_dot_v, f0, roughness);
     let kd_amb = (vec3<f32>(1.0) - env_fres) * (1.0 - metallic);
-    let ambient_diff = kd_amb * albedo * (ambient_col * globals.ambient_sky.w + sun_bounce) * contact_ao;
+    let ambient_diff = kd_amb * albedo * (sky_gi * globals.ambient_sky.w + sun_bounce) * contact_ao;
     let ambient_spec = ibl_refl * env_fres * (1.0 - roughness * 0.58) * (globals.ambient_sky.w * 0.95 + 0.14) * contact_ao;
 
-    // Subtle atmospheric grazing rim highlight for figure-ground separation
     let rim = pow(clamp(1.0 - n_dot_v, 0.0, 1.0), 3.6) * 0.18 * (1.0 - roughness * 0.55);
     let rim_col = mix(globals.sky_horizon.xyz, globals.light_color.xyz * 0.6, max(dot(refl, l), 0.0) * shadow) * rim;
 
     var final_emissive = emissive;
-    if (is_emissive && obj.checker.w <= 0.0) {
+    if (is_emissive && in.checker.w <= 0.0) {
         let fres_core = pow(clamp(1.0 - n_dot_v, 0.0, 1.0), 1.85);
-        // Bright incandescent rim, deeper rich luminous core so spheres/cubes read as 3D energy sources!
         final_emissive = emissive * mix(0.58, 1.42, fres_core);
     }
     var color = direct + indirect_bounce + ambient_diff + ambient_spec + rim_col + final_emissive;
 
-    // Distance fog matching horizon
     let dist = length(globals.camera_pos.xyz - in.world_pos);
     let fog_factor = 1.0 - exp(-pow(dist * globals.sky_zenith.w, 1.8));
     color = mix(color, globals.fog_color.xyz, clamp(fog_factor, 0.0, 0.90));
@@ -359,8 +403,8 @@ fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
 // --- Crisp High-Definition Glowing Energy Spark Billboards ---
 struct ParticleIn {
     @location(0) corner: vec2<f32>,
-    @location(1) inst_pos_size: vec4<f32>, // xyz = world pos, w = size
-    @location(2) inst_color: vec4<f32>,    // rgba
+    @location(1) inst_pos_size: vec4<f32>,
+    @location(2) inst_color: vec4<f32>,
 };
 
 struct ParticleOut {
@@ -386,12 +430,10 @@ fn vs_particle(in: ParticleIn) -> ParticleOut {
 fn fs_particle(in: ParticleOut) -> @location(0) vec4<f32> {
     let d2 = dot(in.uv, in.uv);
     let d = sqrt(d2);
-    // Razor-crisp bright hot core + tight saturated energy halo + smooth circular fade
     let mask = smoothstep(1.0, 0.52, d);
     let core = exp(-d2 * 30.0);
     let halo = exp(-d2 * 8.5) * 0.42;
     let a = clamp((core + halo) * mask, 0.0, 1.0) * in.color.a;
-    // Slight white-hot tint strictly inside the tiny core for jewel-like crispness
     let spark_col = mix(in.color.rgb, vec3<f32>(1.0), core * 0.72);
     return vec4<f32>(clamp(spark_col * a * 2.4, vec3<f32>(0.0), vec3<f32>(8.0)), a);
 }
