@@ -87,6 +87,7 @@ pub struct Material {
     pub checker_scale: f32,
     pub checker_color: [f32; 3],
     pub texture: Option<String>,
+    pub cast_shadow: Option<bool>,
 }
 
 impl Default for Material {
@@ -101,6 +102,7 @@ impl Default for Material {
             checker_scale: 1.0,
             checker_color: [0.32, 0.35, 0.40],
             texture: None,
+            cast_shadow: None,
         }
     }
 }

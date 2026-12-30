@@ -10,10 +10,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
-use winit::event::{DeviceEvent, ElementState, MouseButton, WindowEvent};
+use winit::event::{DeviceEvent, ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
-use winit::window::{Window, WindowId};
+use winit::window::{CursorGrabMode, Window, WindowId};
 
 struct GpuState {
     window: Arc<Window>,
@@ -43,6 +43,14 @@ fn key_name(code: KeyCode) -> Option<&'static str> {
     }
 }
 
+fn initial_orbit_from_offset(offset: [f32; 3]) -> (f32, f32, f32) {
+    let v = Vec3::from_array(offset);
+    let dist = v.length().max(2.0);
+    let pitch = (v.y / dist).clamp(-0.98, 0.98).asin();
+    let yaw = v.x.atan2(v.z);
+    (yaw, pitch, dist)
+}
+
 struct LiveApp {
     scene_path: PathBuf,
     world: EngineWorld,
@@ -52,11 +60,19 @@ struct LiveApp {
     quality: QualityPreset,
     gpu: Option<GpuState>,
 
+    // Free-cam state (scenes without follow_entity)
     yaw: f32,
     pitch: f32,
     cam_pos: Vec3,
+
+    // Third-person orbit camera state (scenes with follow_entity)
+    orbit_yaw: f32,
+    orbit_pitch: f32,
+    orbit_dist: f32,
+
     keys: HashSet<KeyCode>,
-    right_mouse_down: bool,
+    mouse_down: bool,
+    cursor_captured: bool,
 
     last_frame: Instant,
     accumulator: f32,
@@ -86,6 +102,7 @@ impl LiveApp {
         let dir = (cam_target - cam_pos).normalize_or_zero();
         let pitch = dir.y.clamp(-0.99, 0.99).asin();
         let yaw = dir.z.atan2(dir.x);
+        let (orbit_yaw, orbit_pitch, orbit_dist) = initial_orbit_from_offset(world.camera.follow_offset);
         let title_base = format!("EngineSpeedR — {}", world.metadata.name);
         let scene_mtime = std::fs::metadata(&scene_path).and_then(|m| m.modified()).ok();
 
@@ -100,8 +117,12 @@ impl LiveApp {
             yaw,
             pitch,
             cam_pos,
+            orbit_yaw,
+            orbit_pitch,
+            orbit_dist,
             keys: HashSet::new(),
-            right_mouse_down: false,
+            mouse_down: false,
+            cursor_captured: false,
             last_frame: Instant::now(),
             accumulator: 0.0,
             fps_timer: Instant::now(),
@@ -110,6 +131,21 @@ impl LiveApp {
             scene_mtime,
             hot_reload_check: Instant::now(),
         })
+    }
+
+    fn set_cursor_captured(&mut self, capture: bool) {
+        self.cursor_captured = capture;
+        if let Some(gpu) = &self.gpu {
+            if capture {
+                if gpu.window.set_cursor_grab(CursorGrabMode::Locked).is_err() {
+                    let _ = gpu.window.set_cursor_grab(CursorGrabMode::Confined);
+                }
+                gpu.window.set_cursor_visible(false);
+            } else {
+                let _ = gpu.window.set_cursor_grab(CursorGrabMode::None);
+                gpu.window.set_cursor_visible(true);
+            }
+        }
     }
 
     fn reload_scene(&mut self) {
@@ -125,6 +161,10 @@ impl LiveApp {
                 if let Ok(sc) = ScriptRuntime::new(sp) {
                     self.scripts = sc;
                 }
+                let (oy, op, od) = initial_orbit_from_offset(w.camera.follow_offset);
+                self.orbit_yaw = oy;
+                self.orbit_pitch = op;
+                self.orbit_dist = od;
                 self.world = w;
                 self.physics = p;
                 self.cam_pos = Vec3::from_array(self.world.camera.position);
@@ -142,9 +182,14 @@ impl LiveApp {
         }
     }
 
-    fn update_free_camera(&mut self, dt: f32) {
-        // If scene uses follow_entity camera (game mode), don't fight the follow camera
+    fn update_camera(&mut self, dt: f32) {
         if self.world.camera.follow_entity.is_some() {
+            let offset = Vec3::new(
+                self.orbit_dist * self.orbit_pitch.cos() * self.orbit_yaw.sin(),
+                self.orbit_dist * self.orbit_pitch.sin(),
+                self.orbit_dist * self.orbit_pitch.cos() * self.orbit_yaw.cos(),
+            );
+            self.world.camera.follow_offset = [offset.x, offset.y, offset.z];
             return;
         }
         let forward = Vec3::new(
@@ -248,6 +293,12 @@ impl ApplicationHandler for LiveApp {
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::Focused(false) => {
+                self.mouse_down = false;
+                if self.cursor_captured {
+                    self.set_cursor_captured(false);
+                }
+            }
             WindowEvent::Resized(new_size) => {
                 if let Some(gpu) = &mut self.gpu {
                     if new_size.width > 0 && new_size.height > 0 {
@@ -259,8 +310,21 @@ impl ApplicationHandler for LiveApp {
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
-                if button == MouseButton::Right || button == MouseButton::Left {
-                    self.right_mouse_down = state == ElementState::Pressed;
+                if button == MouseButton::Left || button == MouseButton::Right {
+                    let pressed = state == ElementState::Pressed;
+                    self.mouse_down = pressed;
+                    if pressed && !self.cursor_captured {
+                        self.set_cursor_captured(true);
+                    }
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                if self.world.camera.follow_entity.is_some() {
+                    let scroll = match delta {
+                        MouseScrollDelta::LineDelta(_, y) => y,
+                        MouseScrollDelta::PixelDelta(p) => (p.y as f32) * 0.02,
+                    };
+                    self.orbit_dist = (self.orbit_dist - scroll * 1.1).clamp(3.8, 28.0);
                 }
             }
             WindowEvent::KeyboardInput { event, .. } => {
@@ -270,8 +334,14 @@ impl ApplicationHandler for LiveApp {
                         self.world.input.set_key(name, pressed);
                     }
                     if pressed {
-                        if code == KeyCode::Escape {
-                            event_loop.exit();
+                        if code == KeyCode::Tab {
+                            self.set_cursor_captured(!self.cursor_captured);
+                        } else if code == KeyCode::Escape {
+                            if self.cursor_captured {
+                                self.set_cursor_captured(false);
+                            } else {
+                                event_loop.exit();
+                            }
                         } else if code == KeyCode::F5 || code == KeyCode::KeyR {
                             self.reload_scene();
                         } else if code == KeyCode::Digit1 {
@@ -308,7 +378,7 @@ impl ApplicationHandler for LiveApp {
                     }
                 }
 
-                self.update_free_camera(dt);
+                self.update_camera(dt);
 
                 let fixed_dt = self.world.fixed_dt();
                 self.accumulator += dt;
@@ -345,17 +415,18 @@ impl ApplicationHandler for LiveApp {
                     self.fps_frames += 1;
                     if now - self.fps_timer >= Duration::from_millis(500) {
                         let fps = self.fps_frames as f32 / (now - self.fps_timer).as_secs_f32();
+                        let look_hint = if self.cursor_captured { "Look:ON (Tab/Esc unlock)" } else { "Click to Look" };
                         gpu.window.set_title(&format!(
-                            "{} | {:.0} FPS | {} draws ({} culled) | {} tris | {} lights | {} ptcl | AA:{} | Q:{} | F5/R Reload | M Mute",
+                            "{} | {:.0} FPS | {} draws ({} culled) | {} tris | {} lights | AA:{} | Q:{} | {}",
                             self.title_base,
                             fps,
                             stats.draws,
                             stats.culled,
                             stats.triangles,
                             stats.point_lights,
-                            stats.particles,
                             stats.aa_mode,
                             self.quality.label(),
+                            look_hint,
                         ));
                         self.fps_frames = 0;
                         self.fps_timer = now;
@@ -367,10 +438,17 @@ impl ApplicationHandler for LiveApp {
     }
 
     fn device_event(&mut self, _event_loop: &ActiveEventLoop, _id: winit::event::DeviceId, event: DeviceEvent) {
-        if self.right_mouse_down && self.world.camera.follow_entity.is_none() {
-            if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event {
-                self.yaw += (dx as f32) * 0.0032;
-                self.pitch = (self.pitch - (dy as f32) * 0.0032).clamp(-1.45, 1.45);
+        if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event {
+            if !self.cursor_captured && !self.mouse_down {
+                return;
+            }
+            let sens = 0.0036;
+            if self.world.camera.follow_entity.is_some() {
+                self.orbit_yaw -= (dx as f32) * sens;
+                self.orbit_pitch = (self.orbit_pitch + (dy as f32) * sens).clamp(0.10, 1.38);
+            } else {
+                self.yaw += (dx as f32) * sens;
+                self.pitch = (self.pitch - (dy as f32) * sens).clamp(-1.45, 1.45);
             }
         }
     }

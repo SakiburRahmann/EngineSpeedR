@@ -41,6 +41,8 @@ struct ReadSnapshot {
     tick: u64,
     time_sec: f64,
     dt: f64,
+    cam_fwd: [f32; 2],
+    cam_right: [f32; 2],
 }
 
 /// Hot-reloadable Rhai gameplay scripting runtime.
@@ -71,6 +73,8 @@ impl ScriptRuntime {
             tick: 0,
             time_sec: 0.0,
             dt: 1.0 / 60.0,
+            cam_fwd: [0.0, -1.0],
+            cam_right: [1.0, 0.0],
         }));
 
         let mut engine = Engine::new();
@@ -85,6 +89,22 @@ impl ScriptRuntime {
         {
             let s = snap.clone();
             engine.register_fn("dt", move || s.borrow().dt);
+        }
+        {
+            let s = snap.clone();
+            engine.register_fn("cam_fwd_x", move || s.borrow().cam_fwd[0] as f64);
+        }
+        {
+            let s = snap.clone();
+            engine.register_fn("cam_fwd_z", move || s.borrow().cam_fwd[1] as f64);
+        }
+        {
+            let s = snap.clone();
+            engine.register_fn("cam_right_x", move || s.borrow().cam_right[0] as f64);
+        }
+        {
+            let s = snap.clone();
+            engine.register_fn("cam_right_z", move || s.borrow().cam_right[1] as f64);
         }
         {
             let s = snap.clone();
@@ -481,6 +501,13 @@ impl ScriptRuntime {
             s.tick = world.tick;
             s.time_sec = (world.tick as f64) / (world.metadata.tick_hz.max(1) as f64);
             s.dt = world.fixed_dt() as f64;
+            let fx = world.camera.target[0] - world.camera.position[0];
+            let fz = world.camera.target[2] - world.camera.position[2];
+            let flen = (fx * fx + fz * fz).sqrt();
+            let (fwd_x, fwd_z) = if flen > 0.001 { (fx / flen, fz / flen) } else { (0.0, -1.0) };
+            s.cam_fwd = [fwd_x, fwd_z];
+            // Right = forward x up (+Y) = (-fwd_z, fwd_x)
+            s.cam_right = [-fwd_z, fwd_x];
 
             let mut entities_for_ground = Vec::new();
             let mut q = world.ecs.query::<(

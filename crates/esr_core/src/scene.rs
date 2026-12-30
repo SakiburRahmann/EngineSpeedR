@@ -167,6 +167,7 @@ pub struct MaterialDef {
     pub checker_scale: f32,
     pub checker_color: [f32; 3],
     pub texture: Option<String>,
+    pub cast_shadow: Option<bool>,
 }
 
 impl Default for MaterialDef {
@@ -181,6 +182,7 @@ impl Default for MaterialDef {
             checker_scale: 1.0,
             checker_color: [0.32, 0.35, 0.40],
             texture: None,
+            cast_shadow: None,
         }
     }
 }
@@ -197,6 +199,7 @@ impl From<MaterialDef> for Material {
             checker_scale: m.checker_scale.max(0.05),
             checker_color: m.checker_color,
             texture: m.texture,
+            cast_shadow: m.cast_shadow,
         }
     }
 }
@@ -213,6 +216,7 @@ impl From<&Material> for MaterialDef {
             checker_scale: m.checker_scale,
             checker_color: m.checker_color,
             texture: m.texture.clone(),
+            cast_shadow: m.cast_shadow,
         }
     }
 }

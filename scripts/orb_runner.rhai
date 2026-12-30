@@ -33,11 +33,21 @@ fn on_tick() {
     if input_down("w") || input_down("up") { move_z -= 1.0; }
     if input_down("s") || input_down("down") { move_z += 1.0; }
 
+    let fwd_x = cam_fwd_x();
+    let fwd_z = cam_fwd_z();
+    let right_x = cam_right_x();
+    let right_z = cam_right_z();
+    // Map input W/S to forward/back (-move_z) and A/D to left/right (move_x) relative to camera look
+    let inp_fwd = -move_z;
+    let inp_right = move_x;
+    let wish_x = fwd_x * inp_fwd + right_x * inp_right;
+    let wish_z = fwd_z * inp_fwd + right_z * inp_right;
+
     let speed = 9.5;
-    if move_x != 0.0 || move_z != 0.0 {
-        let len = sqrt(move_x * move_x + move_z * move_z);
-        let tx = (move_x / len) * speed;
-        let tz = (move_z / len) * speed;
+    if wish_x != 0.0 || wish_z != 0.0 {
+        let len = sqrt(wish_x * wish_x + wish_z * wish_z);
+        let tx = (wish_x / len) * speed;
+        let tz = (wish_z / len) * speed;
         set_vel("player", vx * 0.72 + tx * 0.28, vy, vz * 0.72 + tz * 0.28);
     }
 
@@ -58,12 +68,11 @@ fn on_tick() {
         set_num("energy", energy - 0.5);
         play_sfx("blast");
         spawn_burst(px, py + 0.2, pz, 55, 0.15, 0.85, 1.0, 9.0);
-        let boost_z = -14.0;
-        if move_x != 0.0 || move_z != 0.0 {
-            let len = sqrt(move_x * move_x + move_z * move_z);
-            apply_impulse("player", (move_x / len) * 14.0, 2.5, (move_z / len) * 14.0);
+        if wish_x != 0.0 || wish_z != 0.0 {
+            let len = sqrt(wish_x * wish_x + wish_z * wish_z);
+            apply_impulse("player", (wish_x / len) * 14.0, 2.5, (wish_z / len) * 14.0);
         } else {
-            apply_impulse("player", 0.0, 2.5, boost_z);
+            apply_impulse("player", fwd_x * 14.0, 2.5, fwd_z * 14.0);
         }
     }
 
@@ -112,7 +121,7 @@ fn on_tick() {
     hud_text("timer", "TIME: " + to_string(secs) + "S", 0.80, 0.03, 1.0);
     hud_text("energy_lbl", "ENERGY", 0.025, 0.885, 0.85);
     hud_bar("energy_bar", 0.025, 0.925, 0.22, 0.026, get_num("energy"), 0.16, 0.85, 1.0);
-    hud_text_color("controls", "WASD MOVE  SPACE JUMP  E PULSE  F5 RELOAD", 0.45, 0.925, 0.72, 0.84, 0.90, 0.98);
+    hud_text_color("controls", "WASD MOVE  MOUSE LOOK  SPACE JUMP  E PULSE  TAB UNLOCK", 0.36, 0.925, 0.68, 0.84, 0.90, 0.98);
 
     if get_num("won") > 0.5 {
         hud_text_color("win", "ARENA CLEARED! ALL ORBS COLLECTED", 0.26, 0.17, 1.35, 1.0, 0.84, 0.22);

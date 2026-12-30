@@ -941,15 +941,15 @@ impl Renderer {
         let mut items: Vec<DrawItem> = Vec::new();
         let mut culled = 0usize;
         {
-            let mut q = world.ecs.query::<(&Transform, &MeshShape, Option<&Material>)>();
-            for (tf, shape, mat_opt) in q.iter(&world.ecs) {
+            let mut q = world.ecs.query::<(&Transform, &MeshShape, Option<&Material>, Option<&PointLight>)>();
+            for (tf, shape, mat_opt, light_opt) in q.iter(&world.ecs) {
                 let s = shape_scale(shape);
                 let bound_r = (tf.scale * s).max_element() * 1.15 + 1.0;
                 if bound_r < 25.0 && !sphere_in_frustum(&frustum, tf.position, bound_r) {
                     culled += 1;
                     continue;
                 }
-                let (mesh, skip_shadow) = match shape {
+                let (mesh, shape_skip_shadow) = match shape {
                     MeshShape::Box { size } => (MeshRef::Builtin(0), size[0] > 20.0),
                     MeshShape::Sphere { .. } => (MeshRef::Builtin(1), false),
                     MeshShape::Cylinder { .. } => (MeshRef::Builtin(2), false),
@@ -960,6 +960,11 @@ impl Renderer {
                     }
                 };
                 let mat = mat_opt.cloned().unwrap_or_default();
+                // Self-luminous light sources should not cast dark shadows unless explicitly forced.
+                let is_emissive_light_source = (light_opt.is_some() && mat.emissive_strength >= 0.5)
+                    || mat.emissive_strength >= 2.0;
+                let casts_shadow = mat.cast_shadow.unwrap_or(!is_emissive_light_source);
+                let skip_shadow = shape_skip_shadow || !casts_shadow;
                 let model = tf.matrix() * Mat4::from_scale(s);
                 let normal_mat = model.inverse().transpose();
                 let bc = srgb3_to_linear(mat.color);
