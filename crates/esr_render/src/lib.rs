@@ -206,7 +206,7 @@ pub struct Renderer {
     depth_tex: wgpu::Texture,
     depth_view: wgpu::TextureView,
 
-    // HDR + quarter-res bloom ping-pong targets
+    // HDR + half-res bloom ping-pong targets
     hdr_tex: wgpu::Texture,
     hdr_view: wgpu::TextureView,
     bloom_a_tex: wgpu::Texture,
@@ -753,8 +753,8 @@ impl Renderer {
             composite_pipeline,
             hud_pipeline,
             box_mesh: GpuMesh::upload(device, &build_unit_box()),
-            sphere_mesh: GpuMesh::upload(device, &build_unit_sphere(20, 32)),
-            cylinder_mesh: GpuMesh::upload(device, &build_unit_cylinder(28)),
+            sphere_mesh: GpuMesh::upload(device, &build_unit_sphere(24, 36)),
+            cylinder_mesh: GpuMesh::upload(device, &build_unit_cylinder(36)),
             plane_mesh: GpuMesh::upload(device, &build_unit_plane()),
             gltf_cache: HashMap::new(),
             particle_quad_vb,
@@ -986,10 +986,11 @@ impl Renderer {
             queue.write_buffer(&self.particle_inst_buf, 0, bytemuck::cast_slice(&inst));
         }
 
+        // Single encoder/submit per frame for lower DX12 CPU/GPU overhead
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("esr_frame_enc") });
         // 1. Directional Shadow Pass
-        let mut enc_s = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("esr_shadow_enc") });
         {
-            let mut rp = enc_s.begin_render_pass(&wgpu::RenderPassDescriptor {
+            let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("esr_shadow_pass"),
                 color_attachments: &[],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
@@ -1014,12 +1015,9 @@ impl Renderer {
                 }
             }
         }
-        queue.submit(std::iter::once(enc_s.finish()));
-
         // 2. Main HDR PBR Pass + Sky Dome + Additive Glowing Particles
         let mut triangles = 0u64;
         let mut drawn = 0usize;
-        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("esr_main_enc") });
         {
             let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("esr_hdr_pass"),
@@ -1290,6 +1288,8 @@ fn create_depth_tex(device: &wgpu::Device, width: u32, height: u32) -> (wgpu::Te
     let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
     (tex, view)
 }
+
+
 
 fn create_hdr_tex(device: &wgpu::Device, label: &str, width: u32, height: u32) -> (wgpu::Texture, wgpu::TextureView) {
     let tex = device.create_texture(&wgpu::TextureDescriptor {

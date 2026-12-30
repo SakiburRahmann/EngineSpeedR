@@ -30,9 +30,16 @@ fn vs_post(@builtin(vertex_index) idx: u32) -> FsOut {
 fn fs_bright(in: FsOut) -> @location(0) vec4<f32> {
     let col = textureSample(hdr_tex, lin_samp, in.uv).rgb;
     let luma = dot(col, vec3<f32>(0.2126, 0.7152, 0.0722));
+    // Soft-knee quadratic HDR extraction (no harsh halo ring around orbs or particles)
     let th = post.params.z;
-    let contrib = max(luma - th, 0.0) / max(luma, 0.001);
-    return vec4<f32>(col * contrib, 1.0);
+    let knee = max(th * 0.55, 0.001);
+    var soft = luma - th + knee;
+    soft = clamp(soft, 0.0, 2.0 * knee);
+    soft = (soft * soft) / (4.0 * knee);
+    let contrib = max(soft, luma - th) / max(luma, 0.0001);
+    // Clamp ultra-bright spark spikes so bloom never turns mushy white
+    let out_col = clamp(col * contrib, vec3<f32>(0.0), vec3<f32>(6.0));
+    return vec4<f32>(out_col, 1.0);
 }
 
 @fragment
@@ -60,10 +67,9 @@ fn fs_composite(in: FsOut) -> @location(0) vec4<f32> {
     let hdr = textureSample(hdr_tex, lin_samp, in.uv).rgb;
     let bloom = textureSample(bloom_tex, lin_samp, in.uv).rgb;
     var col = hdr + bloom * post.params.y;
-    // Very subtle cinematic vignette
     let p = in.uv * 2.0 - 1.0;
-    let vig = 1.0 - dot(p, p) * 0.09;
-    col = col * clamp(vig, 0.72, 1.0);
+    let vig = 1.0 - dot(p, p) * 0.075;
+    col = col * clamp(vig, 0.78, 1.0);
     let mapped = aces_tonemap(col * post.params.x);
     return vec4<f32>(mapped, 1.0);
 }

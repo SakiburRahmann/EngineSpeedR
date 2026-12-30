@@ -236,7 +236,7 @@ impl ApplicationHandler for LiveApp {
             present_mode,
             alpha_mode: caps.alpha_modes[0],
             view_formats: vec![],
-            desired_maximum_frame_latency: 2,
+            desired_maximum_frame_latency: 1,
         };
         surface.configure(&device, &config);
 
@@ -323,6 +323,9 @@ impl ApplicationHandler for LiveApp {
                 }
 
                 if let Some(gpu) = &mut self.gpu {
+                    if gpu.config.width == 0 || gpu.config.height == 0 || gpu.window.is_minimized().unwrap_or(false) {
+                        return;
+                    }
                     let frame = match gpu.surface.get_current_texture() {
                         Ok(f) => f,
                         Err(wgpu::SurfaceError::Lost) => {
@@ -373,14 +376,16 @@ impl ApplicationHandler for LiveApp {
 
     fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
         if let Some(gpu) = &self.gpu {
-            gpu.window.request_redraw();
+            if !gpu.window.is_minimized().unwrap_or(false) {
+                gpu.window.request_redraw();
+            }
         }
     }
 }
 
 pub fn run_window(scene_path: PathBuf, quality_override: Option<QualityPreset>) -> Result<()> {
     let event_loop = EventLoop::new().context("Failed to create window event loop")?;
-    event_loop.set_control_flow(ControlFlow::Poll);
+    event_loop.set_control_flow(ControlFlow::Wait);
     let mut app = LiveApp::new(scene_path, quality_override)?;
     event_loop.run_app(&mut app).context("Event loop error")?;
     Ok(())

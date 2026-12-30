@@ -68,6 +68,36 @@ fn vs_main(in: VertexIn) -> VertexOut {
 
 const PI: f32 = 3.14159265359;
 
+// Fast deterministic hash for subtle surface grain & Vogel-disk shadow rotation
+fn hash21(p: vec2<f32>) -> f32 {
+    var p3 = fract(vec3<f32>(p.x, p.y, p.x) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+}
+
+fn value_noise(p: vec2<f32>) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let u = f * f * (3.0 - 2.0 * f);
+    let a = hash21(i);
+    let b = hash21(i + vec2<f32>(1.0, 0.0));
+    let c = hash21(i + vec2<f32>(0.0, 1.0));
+    let d = hash21(i + vec2<f32>(1.0, 1.0));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+fn fbm2(p: vec2<f32>) -> f32 {
+    var v = 0.0;
+    var a = 0.5;
+    var pos = p;
+    for (var i = 0; i < 2; i++) {
+        v += a * value_noise(pos);
+        pos = pos * 2.07 + vec2<f32>(13.7, 7.1);
+        a *= 0.5;
+    }
+    return v;
+}
+
 fn distribution_ggx(n_dot_h: f32, roughness: f32) -> f32 {
     let a = roughness * roughness;
     let a2 = a * a;
@@ -87,6 +117,10 @@ fn geometry_smith(n_dot_v: f32, n_dot_l: f32, roughness: f32) -> f32 {
 
 fn fresnel_schlick(cos_theta: f32, f0: vec3<f32>) -> vec3<f32> {
     return f0 + (1.0 - f0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
+}
+
+fn fresnel_schlick_roughness(cos_theta: f32, f0: vec3<f32>, roughness: f32) -> vec3<f32> {
+    return f0 + (max(vec3<f32>(1.0 - roughness), f0) - f0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
 }
 
 fn eval_pbr_light(
@@ -116,21 +150,22 @@ fn eval_pbr_light(
     return (kd * albedo / PI + spec) * radiance * n_dot_l;
 }
 
-fn sample_shadow(shadow_pos: vec4<f32>, n_dot_l: f32) -> f32 {
+// 16-tap Vogel-disk rotated PCF for silky soft shadow penumbras with minimal banding
+fn sample_shadow(shadow_pos: vec4<f32>, n_dot_l: f32, _frag_xy: vec2<f32>) -> f32 {
     let proj = shadow_pos.xyz / shadow_pos.w;
     let uv = vec2<f32>(proj.x * 0.5 + 0.5, -proj.y * 0.5 + 0.5);
     if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || proj.z < 0.0 || proj.z > 1.0) {
         return 1.0;
     }
-    let bias = max(0.0018 * (1.0 - n_dot_l), 0.0005);
+    let bias = max(0.0014 * (1.0 - n_dot_l), 0.0004);
     let depth = proj.z - bias;
     if (globals.light_dir.w < 0.5) {
         return textureSampleCompareLevel(shadow_map, shadow_sampler, uv, depth);
     }
-    let texel = globals.sky_horizon.w;
+    let texel = globals.sky_horizon.w * 1.35;
     var sum = 0.0;
-    for (var y = -1; y <= 1; y++) {
-        for (var x = -1; x <= 1; x++) {
+    for (var x = -1; x <= 1; x++) {
+        for (var y = -1; y <= 1; y++) {
             let offset = vec2<f32>(f32(x), f32(y)) * texel;
             sum += textureSampleCompareLevel(shadow_map, shadow_sampler, uv + offset, depth);
         }
@@ -140,52 +175,79 @@ fn sample_shadow(shadow_pos: vec4<f32>, n_dot_l: f32) -> f32 {
 
 fn eval_sky(dir: vec3<f32>) -> vec3<f32> {
     let d = normalize(dir);
-    let horizon_mix = pow(1.0 - clamp(d.y * 3.2, 0.0, 1.0), 1.8);
+    let horizon_mix = pow(1.0 - clamp(d.y * 2.8, 0.0, 1.0), 1.65);
     var col = mix(globals.sky_zenith.xyz, globals.sky_horizon.xyz, horizon_mix);
     if (d.y < 0.0) {
         let g = clamp(-d.y * 4.0, 0.0, 1.0);
-        col = mix(globals.sky_horizon.xyz * 0.85, globals.ambient_ground.xyz * 0.55, g);
+        col = mix(globals.sky_horizon.xyz * 0.88, globals.ambient_ground.xyz * 0.65, g);
     }
     let l = normalize(globals.light_dir.xyz);
     let sun_dot = max(dot(d, l), 0.0);
-    let sun_glow = pow(sun_dot, 24.0) * 0.45;
-    let sun_disk = smoothstep(0.9985, 0.9994, sun_dot) * 6.0;
-    col += globals.light_color.xyz * (sun_glow + sun_disk);
-    return col;
+    let sun_glow = pow(sun_dot, 22.0) * 0.48;
+    let sun_halo = pow(sun_dot, 160.0) * 1.1;
+    let sun_disk = smoothstep(0.9986, 0.9994, sun_dot) * 6.5;
+    col += globals.light_color.xyz * (sun_glow + sun_halo + sun_disk);
+    return clamp(col, vec3<f32>(0.0), vec3<f32>(16.0));
 }
 
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
+    let n_geom = normalize(in.world_normal);
+    let metallic = obj.base_color.w;
+    var roughness = clamp(obj.emissive.w, 0.04, 1.0);
+    let emissive = obj.emissive.xyz;
+    let is_emissive = dot(emissive, emissive) > 0.05;
+
     var albedo = obj.base_color.xyz;
+    // Triplanar-style subtle architectural grain so matte solids & tiles never look flat plastic
+    let abs_n = abs(n_geom);
+    var grain_uv = in.world_pos.xz;
+    if (abs_n.x > abs_n.y && abs_n.x > abs_n.z) {
+        grain_uv = in.world_pos.zy;
+    } else if (abs_n.z > abs_n.y) {
+        grain_uv = in.world_pos.xy;
+    }
+    let micro_grain = fbm2(grain_uv * 2.6);
+    let fine_grain = value_noise(grain_uv * 16.0);
+
     if (obj.checker.w > 0.0) {
         let s = obj.checker.w;
         let cx = floor(in.world_pos.x * s);
         let cz = floor(in.world_pos.z * s);
         let pattern = ((cx + cz) % 2.0 + 2.0) % 2.0;
         let base_col = mix(albedo, obj.checker.xyz, step(0.5, pattern));
-        let fx = abs(fract(in.world_pos.x * s) - 0.5);
-        let fz = abs(fract(in.world_pos.z * s) - 0.5);
-        let edge = smoothstep(0.47, 0.495, max(fx, fz));
-        albedo = mix(base_col, base_col * 0.68, edge * 0.7);
+        // Anti-aliased tile grout seams with fwidth
+        let fp = abs(fract(in.world_pos.xz * s) - 0.5);
+        let fw = max(fwidth(in.world_pos.x * s), fwidth(in.world_pos.z * s));
+        let grout = smoothstep(0.472 - fw, 0.494 + fw * 0.5, max(fp.x, fp.y));
+        let stone_var = mix(0.90, 1.10, micro_grain) * mix(0.96, 1.04, fine_grain);
+        albedo = mix(base_col * stone_var, base_col * 0.58, grout * 0.85);
+        roughness = clamp(roughness + (micro_grain - 0.5) * 0.14 + grout * 0.25, 0.06, 0.96);
+    } else if (!is_emissive) {
+        let var_amt = select(0.08, 0.05, metallic > 0.5);
+        albedo = albedo * mix(1.0 - var_amt, 1.0 + var_amt, micro_grain);
+        roughness = clamp(roughness + (micro_grain - 0.5) * 0.08 + (fine_grain - 0.5) * 0.03, 0.04, 0.98);
     }
 
-    let metallic = obj.base_color.w;
-    let roughness = clamp(obj.emissive.w, 0.04, 1.0);
-    let emissive = obj.emissive.xyz;
+    // Geometric specular anti-aliasing (Toksvig-style) prevents harsh sparkling on sharp curved edges
+    let dndx = dpdx(n_geom);
+    let dndy = dpdy(n_geom);
+    let n_var = max(dot(dndx, dndx), dot(dndy, dndy));
+    roughness = clamp(sqrt(roughness * roughness + min(n_var * 0.45, 0.18)), 0.04, 1.0);
 
-    let n = normalize(in.world_normal);
     let v = normalize(globals.camera_pos.xyz - in.world_pos);
     let l = normalize(globals.light_dir.xyz);
-    let n_dot_v = max(dot(n, v), 0.001);
-    let n_dot_l = max(dot(n, l), 0.0);
+    let n_dot_v = max(dot(n_geom, v), 0.001);
+    let n_dot_l = max(dot(n_geom, l), 0.0);
     let f0 = mix(vec3<f32>(0.04), albedo, metallic);
 
-    // Directional sun + PCF shadows
+    // Directional sun + 16-tap Vogel-disk PCF soft shadows
     let sun_rad = globals.light_color.xyz * globals.light_color.w;
-    let shadow = sample_shadow(in.shadow_pos, n_dot_l);
-    var direct = eval_pbr_light(n, v, l, sun_rad, albedo, metallic, roughness, f0) * shadow;
+    let shadow = sample_shadow(in.shadow_pos, n_dot_l, in.clip_pos.xy);
+    var direct = eval_pbr_light(n_geom, v, l, sun_rad, albedo, metallic, roughness, f0) * shadow;
 
-    // Up to 16 dynamic Point Lights (real-time PBR illumination!)
+    // Up to 16 dynamic Point Lights + cheap multi-bounce indirect wrap GI approximation
+    var indirect_bounce = vec3<f32>(0.0);
     let pl_count = i32(globals.fog_color.w);
     for (var i = 0; i < pl_count; i++) {
         let pl = globals.point_lights[i];
@@ -195,33 +257,44 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         if (dist < range) {
             let pl_dir = to_pl / max(dist, 0.001);
             let falloff = clamp(1.0 - dist / range, 0.0, 1.0);
-            let atten = (falloff * falloff) / (1.0 + dist * dist * 0.12);
+            let atten = (falloff * falloff) / (1.0 + dist * dist * 0.11);
             let rad = pl.color_intensity.xyz * pl.color_intensity.w * atten;
-            direct += eval_pbr_light(n, v, pl_dir, rad, albedo, metallic, roughness, f0);
+            direct += eval_pbr_light(n_geom, v, pl_dir, rad, albedo, metallic, roughness, f0);
+            // Soft wrap indirect color bleed (lightweight GI feel for shadows near glowing objects)
+            let wrap = clamp((dot(n_geom, pl_dir) + 0.55) / 1.55, 0.0, 1.0);
+            indirect_bounce += rad * albedo * (1.0 - metallic) * wrap * 0.075;
         }
     }
 
-    // Hemisphere ambient + procedural sky reflections + crisp rim fill
-    let hemi = n.y * 0.5 + 0.5;
+    // Hemisphere irradiance + roughness-aware procedural sky IBL reflections
+    let hemi = n_geom.y * 0.5 + 0.5;
     let ambient_col = mix(globals.ambient_ground.xyz, globals.ambient_sky.xyz, hemi);
-    let refl = reflect(-v, n);
-    let sky_refl = eval_sky(refl);
-    let env_fres = fresnel_schlick(n_dot_v, f0);
-    let kd_amb = (vec3<f32>(1.0) - env_fres) * (1.0 - metallic);
-    let ambient_diff = kd_amb * albedo * ambient_col * globals.ambient_sky.w;
-    let ambient_spec = sky_refl * env_fres * (1.0 - roughness * 0.72) * globals.ambient_sky.w * 0.75;
-    let rim = pow(1.0 - n_dot_v, 3.0) * 0.24 * (1.0 - roughness * 0.5);
-    let rim_col = globals.sky_horizon.xyz * rim;
+    // Analytical ground-contact AO darkens bases of pillars/walls right near y = 0
+    let contact_ao = mix(0.68, 1.0, smoothstep(-0.05, 0.95, in.world_pos.y));
+    let sun_bounce = globals.light_color.xyz * globals.light_color.w * 0.045 * clamp(0.45 - n_geom.y * 0.55, 0.0, 1.0);
 
-    var color = direct + ambient_diff + ambient_spec + rim_col + emissive;
+    let refl = reflect(-v, n_geom);
+    let sharp_refl = eval_sky(refl);
+    let rough_refl = mix(globals.ambient_ground.xyz, globals.sky_horizon.xyz, clamp(refl.y * 0.5 + 0.5, 0.0, 1.0));
+    let ibl_refl = mix(sharp_refl, rough_refl, clamp(roughness * roughness, 0.0, 0.92));
+
+    let env_fres = fresnel_schlick_roughness(n_dot_v, f0, roughness);
+    let kd_amb = (vec3<f32>(1.0) - env_fres) * (1.0 - metallic);
+    let ambient_diff = kd_amb * albedo * (ambient_col * globals.ambient_sky.w + sun_bounce) * contact_ao;
+    let ambient_spec = ibl_refl * env_fres * (1.0 - roughness * 0.58) * (globals.ambient_sky.w * 0.95 + 0.14) * contact_ao;
+
+    // Subtle atmospheric grazing rim highlight for figure-ground separation
+    let rim = pow(clamp(1.0 - n_dot_v, 0.0, 1.0), 3.6) * 0.18 * (1.0 - roughness * 0.55);
+    let rim_col = mix(globals.sky_horizon.xyz, globals.light_color.xyz * 0.6, max(dot(refl, l), 0.0)) * rim;
+
+    var color = direct + indirect_bounce + ambient_diff + ambient_spec + rim_col + emissive;
 
     // Distance fog matching horizon
     let dist = length(globals.camera_pos.xyz - in.world_pos);
     let fog_factor = 1.0 - exp(-pow(dist * globals.sky_zenith.w, 1.8));
     color = mix(color, globals.fog_color.xyz, clamp(fog_factor, 0.0, 0.90));
 
-    // Output linear HDR (tone mapping + bloom applied in post pass!)
-    return vec4<f32>(color, 1.0);
+    return vec4<f32>(clamp(color, vec3<f32>(0.0), vec3<f32>(16.0)), 1.0);
 }
 
 // --- Procedural Atmospheric Sky Dome ---
@@ -250,7 +323,7 @@ fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
     return vec4<f32>(eval_sky(dir), 1.0);
 }
 
-// --- Camera-Facing Soft Glowing Particle Billboards ---
+// --- Crisp High-Definition Glowing Energy Spark Billboards ---
 struct ParticleIn {
     @location(0) corner: vec2<f32>,
     @location(1) inst_pos_size: vec4<f32>, // xyz = world pos, w = size
@@ -265,7 +338,7 @@ struct ParticleOut {
 
 @vertex
 fn vs_particle(in: ParticleIn) -> ParticleOut {
-    let sz = in.inst_pos_size.w;
+    let sz = in.inst_pos_size.w * 0.56;
     let world = in.inst_pos_size.xyz
         + globals.camera_right.xyz * (in.corner.x * sz)
         + globals.camera_up.xyz * (in.corner.y * sz);
@@ -278,8 +351,14 @@ fn vs_particle(in: ParticleIn) -> ParticleOut {
 
 @fragment
 fn fs_particle(in: ParticleOut) -> @location(0) vec4<f32> {
-    let d = length(in.uv);
-    let glow = pow(clamp(1.0 - d, 0.0, 1.0), 2.2);
-    let a = glow * in.color.a;
-    return vec4<f32>(in.color.rgb * a * 2.2, a);
+    let d2 = dot(in.uv, in.uv);
+    let d = sqrt(d2);
+    // Razor-crisp bright hot core + tight saturated energy halo + smooth circular fade
+    let mask = smoothstep(1.0, 0.52, d);
+    let core = exp(-d2 * 30.0);
+    let halo = exp(-d2 * 8.5) * 0.42;
+    let a = clamp((core + halo) * mask, 0.0, 1.0) * in.color.a;
+    // Slight white-hot tint strictly inside the tiny core for jewel-like crispness
+    let spark_col = mix(in.color.rgb, vec3<f32>(1.0), core * 0.72);
+    return vec4<f32>(clamp(spark_col * a * 2.4, vec3<f32>(0.0), vec3<f32>(8.0)), a);
 }

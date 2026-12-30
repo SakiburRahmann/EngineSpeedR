@@ -29,8 +29,8 @@ sky_horizon = [0.24, 0.35, 0.56]
 fog_color = [0.18, 0.27, 0.46]
 fog_density = 0.010
 exposure = 1.15
-bloom_strength = 0.52
-bloom_threshold = 0.88
+bloom_strength = 0.34
+bloom_threshold = 1.05
 quality = "medium"
 
 # --- Arena Floor & Raised Center Dais ---
