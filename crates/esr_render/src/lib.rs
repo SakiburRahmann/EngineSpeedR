@@ -1,9 +1,11 @@
 pub mod cache;
+pub mod drs;
 pub mod font;
 pub mod geometry;
 pub mod headless;
 pub mod hud;
 pub mod shadow;
+pub mod textures;
 
 use bytemuck::{Pod, Zeroable};
 use esr_core::{EngineWorld, Material, MeshShape, PointLight, QualityPreset, Transform};
@@ -13,11 +15,13 @@ use std::collections::HashMap;
 use wgpu::util::DeviceExt;
 
 use cache::{recommended_mesh_budget, ByteSized, LruByteCache};
+pub use drs::DrsController;
 use geometry::{
-    build_unit_box, build_unit_cylinder, build_unit_plane, build_unit_sphere, load_gltf_mesh,
+    build_unit_box, build_unit_cylinder, build_unit_plane, build_unit_sphere, load_gltf_asset,
     shape_scale, MeshData, Vertex,
 };
 pub use headless::HeadlessContext;
+use textures::{recommended_max_tex_dim, upload_mipmapped_texture, RawTextureData};
 use hud::{build_hud_vertices_into, create_hud_font_atlas, HudVert};
 use shadow::{compute_csm_matrices, is_flat_floor_box};
 
@@ -186,6 +190,41 @@ impl ByteSized for GpuMesh {
     }
 }
 
+/// Complete cached glTF asset: 3 LOD mesh tiers + exact bounding radius + mipmapped PBR textures.
+struct GpuGltfAsset {
+    lod0: GpuMesh,
+    lod1: GpuMesh,
+    lod2: GpuMesh,
+    bound_radius: f32,
+    has_textures: bool,
+    base_color_factor: [f32; 3],
+    metallic_factor: f32,
+    roughness_factor: f32,
+    emissive_factor: [f32; 3],
+    _albedo_tex: Option<wgpu::Texture>,
+    _mr_tex: Option<wgpu::Texture>,
+    _normal_tex: Option<wgpu::Texture>,
+    _emissive_tex: Option<wgpu::Texture>,
+    mat_bg: wgpu::BindGroup,
+    total_bytes: usize,
+}
+
+impl GpuGltfAsset {
+    fn lod_mesh(&self, lod: u32) -> &GpuMesh {
+        match lod {
+            0 => &self.lod0,
+            1 => &self.lod1,
+            _ => &self.lod2,
+        }
+    }
+}
+
+impl ByteSized for GpuGltfAsset {
+    fn byte_size(&self) -> usize {
+        self.total_bytes
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct DrawBatch {
     mesh_id: u32,
@@ -278,9 +317,9 @@ fn cascade_res_for_quality(q: QualityPreset) -> u32 {
 pub fn select_mesh_lod(dist: f32, world_radius: f32, fov_rad: f32) -> u8 {
     let half_tan = (fov_rad * 0.5).tan().max(0.05);
     let proj_frac = (world_radius.max(0.05) * 2.0) / (dist.max(0.01) * 2.0 * half_tan);
-    if proj_frac >= 0.11 {
+    if proj_frac >= 0.16 {
         0
-    } else if proj_frac >= 0.045 {
+    } else if proj_frac >= 0.065 {
         1
     } else {
         2
@@ -315,6 +354,17 @@ pub struct Renderer {
     global_bgl: wgpu::BindGroupLayout,
     shadow_global_bg: wgpu::BindGroup,
     global_bg: wgpu::BindGroup,
+
+    mat_bgl: wgpu::BindGroupLayout,
+    mat_sampler: wgpu::Sampler,
+    default_mat_bg: wgpu::BindGroup,
+    _default_white_tex: wgpu::Texture,
+    default_white_view: wgpu::TextureView,
+    _default_normal_tex: wgpu::Texture,
+    default_normal_view: wgpu::TextureView,
+    _default_black_tex: wgpu::Texture,
+    default_black_view: wgpu::TextureView,
+    max_gltf_tex_dim: u32,
 
     shadow_tex_0: wgpu::Texture,
     shadow_view_0: wgpu::TextureView,
@@ -371,7 +421,7 @@ pub struct Renderer {
     cylinder_lod1: GpuMesh,
     cylinder_lod2: GpuMesh,
     plane_mesh: GpuMesh,
-    mesh_cache: LruByteCache<GpuMesh>,
+    mesh_cache: LruByteCache<GpuGltfAsset>,
 
     instance_buf: wgpu::Buffer,
     instance_cap: usize,
@@ -568,9 +618,91 @@ impl Renderer {
             bind_group_layouts: &[&shadow_global_bgl],
             push_constant_ranges: &[],
         });
+        let mat_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("esr_mat_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let mat_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("esr_mat_sampler"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            address_mode_w: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::FilterMode::Linear,
+            anisotropy_clamp: 1,
+            ..Default::default()
+        });
+        let (default_white_tex, default_white_view, _) = upload_mipmapped_texture(
+            device, queue, "esr_def_white", &RawTextureData::solid(255, 255, 255, 255, true, false), 1,
+        );
+        let (default_normal_tex, default_normal_view, _) = upload_mipmapped_texture(
+            device, queue, "esr_def_normal", &RawTextureData::solid(128, 128, 255, 255, false, true), 1,
+        );
+        let (default_black_tex, default_black_view, _) = upload_mipmapped_texture(
+            device, queue, "esr_def_black", &RawTextureData::solid(0, 0, 0, 255, true, false), 1,
+        );
+        let default_mat_bg = make_mat_bg(
+            device,
+            &mat_bgl,
+            &default_white_view,
+            &default_white_view,
+            &default_normal_view,
+            &default_black_view,
+            &mat_sampler,
+        );
+        let max_gltf_tex_dim = recommended_max_tex_dim(adapter_info.device_type);
+
         let main_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("esr_main_layout"),
-            bind_group_layouts: &[&global_bgl],
+            bind_group_layouts: &[&global_bgl, &mat_bgl],
             push_constant_ranges: &[],
         });
         let post_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -886,6 +1018,16 @@ impl Renderer {
             global_bgl,
             shadow_global_bg,
             global_bg,
+            mat_bgl,
+            mat_sampler,
+            default_mat_bg,
+            _default_white_tex: default_white_tex,
+            default_white_view,
+            _default_normal_tex: default_normal_tex,
+            default_normal_view,
+            _default_black_tex: default_black_tex,
+            default_black_view,
+            max_gltf_tex_dim,
             shadow_tex_0,
             shadow_view_0,
             shadow_tex_1,
@@ -1052,26 +1194,104 @@ impl Renderer {
         }
     }
 
-    fn intern_gltf_id(&mut self, path: &str) -> u32 {
-        if let Some(&id) = self.scratch_gltf_ids.get(path) {
-            return id;
+    fn intern_gltf_slot(&mut self, path: &str) -> u32 {
+        if let Some(&slot) = self.scratch_gltf_ids.get(path) {
+            return slot;
         }
-        let id = FIRST_GLTF_MESH_ID + self.scratch_gltf_paths.len() as u32;
+        let slot = self.scratch_gltf_paths.len() as u32;
         self.scratch_gltf_paths.push(path.to_string());
-        self.scratch_gltf_ids.insert(path.to_string(), id);
-        id
+        self.scratch_gltf_ids.insert(path.to_string(), slot);
+        slot
     }
 
-    fn ensure_gltf_loaded(&mut self, device: &wgpu::Device, frame: u64) {
+    fn ensure_gltf_loaded(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, frame: u64) {
+        let max_dim = self.max_gltf_tex_dim;
         for i in 0..self.scratch_gltf_paths.len() {
             let path = &self.scratch_gltf_paths[i];
             if self.mesh_cache.get_touch(path, frame).is_some() || self.mesh_cache.is_failed(path) {
                 continue;
             }
-            match load_gltf_mesh(path) {
-                Ok(mesh) => {
-                    let gpu = GpuMesh::upload(device, &mesh);
-                    self.mesh_cache.insert(path.clone(), gpu, frame);
+            match load_gltf_asset(path) {
+                Ok(asset) => {
+                    let lod0 = GpuMesh::upload(device, &asset.lod0);
+                    let lod1 = GpuMesh::upload(device, &asset.lod1);
+                    let lod2 = GpuMesh::upload(device, &asset.lod2);
+                    let mut total_bytes = lod0.gpu_bytes + lod1.gpu_bytes + lod2.gpu_bytes;
+
+                    let (albedo_tex, albedo_v) = match &asset.material.albedo_tex {
+                        Some(raw) => {
+                            let (t, v, b) = upload_mipmapped_texture(device, queue, "esr_gltf_albedo", raw, max_dim);
+                            total_bytes += b;
+                            (Some(t), Some(v))
+                        }
+                        None => (None, None),
+                    };
+                    let (mr_tex, mr_v) = match &asset.material.mr_tex {
+                        Some(raw) => {
+                            let (t, v, b) = upload_mipmapped_texture(device, queue, "esr_gltf_mr", raw, max_dim);
+                            total_bytes += b;
+                            (Some(t), Some(v))
+                        }
+                        None => (None, None),
+                    };
+                    let (normal_tex, normal_v) = match &asset.material.normal_tex {
+                        Some(raw) => {
+                            let (t, v, b) = upload_mipmapped_texture(device, queue, "esr_gltf_normal", raw, max_dim);
+                            total_bytes += b;
+                            (Some(t), Some(v))
+                        }
+                        None => (None, None),
+                    };
+                    let (emissive_tex, emissive_v) = match &asset.material.emissive_tex {
+                        Some(raw) => {
+                            let (t, v, b) = upload_mipmapped_texture(device, queue, "esr_gltf_emissive", raw, max_dim);
+                            total_bytes += b;
+                            (Some(t), Some(v))
+                        }
+                        None => (None, None),
+                    };
+
+                    let mat_bg = make_mat_bg(
+                        device,
+                        &self.mat_bgl,
+                        albedo_v.as_ref().unwrap_or(&self.default_white_view),
+                        mr_v.as_ref().unwrap_or(&self.default_white_view),
+                        normal_v.as_ref().unwrap_or(&self.default_normal_view),
+                        emissive_v.as_ref().unwrap_or(&self.default_black_view),
+                        &self.mat_sampler,
+                    );
+
+                    eprintln!(
+                        "[speedr] Loaded glTF '{path}' (tris {} -> {} -> {}, r={:.2}, tex={}, {:.2} MB)",
+                        asset.lod0.indices.len() / 3,
+                        asset.lod1.indices.len() / 3,
+                        asset.lod2.indices.len() / 3,
+                        asset.bound_radius,
+                        asset.material.has_textures,
+                        total_bytes as f32 / (1024.0 * 1024.0),
+                    );
+
+                    self.mesh_cache.insert(
+                        path.clone(),
+                        GpuGltfAsset {
+                            lod0,
+                            lod1,
+                            lod2,
+                            bound_radius: asset.bound_radius,
+                            has_textures: asset.material.has_textures,
+                            base_color_factor: asset.material.base_color_factor,
+                            metallic_factor: asset.material.metallic_factor,
+                            roughness_factor: asset.material.roughness_factor,
+                            emissive_factor: asset.material.emissive_factor,
+                            _albedo_tex: albedo_tex,
+                            _mr_tex: mr_tex,
+                            _normal_tex: normal_tex,
+                            _emissive_tex: emissive_tex,
+                            mat_bg,
+                            total_bytes,
+                        },
+                        frame,
+                    );
                 }
                 Err(err) => {
                     eprintln!("[speedr] Skipping broken glTF asset '{path}': {err}");
@@ -1082,19 +1302,26 @@ impl Renderer {
     }
 
     fn resolve_mesh_by_id(&self, mesh_id: u32) -> Option<&GpuMesh> {
+        self.resolve_mesh_and_bg(mesh_id).map(|(m, _)| m)
+    }
+
+    fn resolve_mesh_and_bg(&self, mesh_id: u32) -> Option<(&GpuMesh, &wgpu::BindGroup)> {
         match mesh_id {
-            MESH_BOX => Some(&self.box_mesh),
-            MESH_SPHERE_LOD0 => Some(&self.sphere_lod0),
-            MESH_SPHERE_LOD1 => Some(&self.sphere_lod1),
-            MESH_SPHERE_LOD2 => Some(&self.sphere_lod2),
-            MESH_CYL_LOD0 => Some(&self.cylinder_lod0),
-            MESH_CYL_LOD1 => Some(&self.cylinder_lod1),
-            MESH_CYL_LOD2 => Some(&self.cylinder_lod2),
-            MESH_PLANE => Some(&self.plane_mesh),
+            MESH_BOX => Some((&self.box_mesh, &self.default_mat_bg)),
+            MESH_SPHERE_LOD0 => Some((&self.sphere_lod0, &self.default_mat_bg)),
+            MESH_SPHERE_LOD1 => Some((&self.sphere_lod1, &self.default_mat_bg)),
+            MESH_SPHERE_LOD2 => Some((&self.sphere_lod2, &self.default_mat_bg)),
+            MESH_CYL_LOD0 => Some((&self.cylinder_lod0, &self.default_mat_bg)),
+            MESH_CYL_LOD1 => Some((&self.cylinder_lod1, &self.default_mat_bg)),
+            MESH_CYL_LOD2 => Some((&self.cylinder_lod2, &self.default_mat_bg)),
+            MESH_PLANE => Some((&self.plane_mesh, &self.default_mat_bg)),
             id => {
-                let idx = (id - FIRST_GLTF_MESH_ID) as usize;
-                let path = self.scratch_gltf_paths.get(idx)?;
-                self.mesh_cache.get(path)
+                let rel = id - FIRST_GLTF_MESH_ID;
+                let slot = (rel / 3) as usize;
+                let lod = rel % 3;
+                let path = self.scratch_gltf_paths.get(slot)?;
+                let asset = self.mesh_cache.get(path)?;
+                Some((asset.lod_mesh(lod), &asset.mat_bg))
             }
         }
     }
@@ -1199,6 +1426,15 @@ impl Renderer {
         // Gather, frustum-cull, and classify instances into main + cascade 0 + cascade 1
         self.scratch_gltf_paths.clear();
         self.scratch_gltf_ids.clear();
+        {
+            let mut gq = world.ecs.query::<&MeshShape>();
+            for shape in gq.iter(&world.ecs) {
+                if let MeshShape::Gltf { path } = shape {
+                    self.intern_gltf_slot(path);
+                }
+            }
+        }
+        self.ensure_gltf_loaded(device, queue, frame);
         self.scratch_main.clear();
         self.scratch_c0.clear();
         self.scratch_c1.clear();
@@ -1210,7 +1446,14 @@ impl Renderer {
             let mut q = world.ecs.query::<(&Transform, &MeshShape, Option<&Material>, Option<&PointLight>)>();
             for (tf, shape, mat_opt, light_opt) in q.iter(&world.ecs) {
                 let s = shape_scale(shape);
-                let bound_r = (tf.scale * s).abs().max_element() * 1.15 + 1.0;
+                let bound_r = match shape {
+                    MeshShape::Gltf { path } => self
+                        .mesh_cache
+                        .get(path)
+                        .map(|a| a.bound_radius * tf.scale.abs().max_element())
+                        .unwrap_or(25.0),
+                    _ => (tf.scale * s).abs().max_element() * 1.15 + 1.0,
+                };
                 let mat_casts_shadow = match mat_opt {
                     Some(m) => {
                         let is_em = (light_opt.is_some() && m.emissive_strength >= 0.5) || m.emissive_strength >= 2.0;
@@ -1259,8 +1502,9 @@ impl Renderer {
                     }
                     MeshShape::Plane { .. } => (MESH_PLANE, MESH_PLANE, MESH_PLANE),
                     MeshShape::Gltf { path } => {
-                        let id = self.intern_gltf_id(path);
-                        (id, id, id)
+                        let slot = self.intern_gltf_slot(path);
+                        let base = FIRST_GLTF_MESH_ID + slot * 3;
+                        (base + lod as u32, base + 1, base + 2)
                     }
                 };
 
@@ -1271,14 +1515,33 @@ impl Renderer {
                 let bc = srgb3_to_linear(mat.color);
                 let em = srgb3_to_linear(mat.emissive);
                 let cc = srgb3_to_linear(mat.checker_color);
-                let inst = ObjectInstance {
-                    model: model.to_cols_array_2d(),
-                    normal_c0: normal_mat.x_axis.to_array(),
-                    normal_c1: normal_mat.y_axis.to_array(),
-                    normal_c2: normal_mat.z_axis.to_array(),
-                    base_color: [bc[0], bc[1], bc[2], mat.metallic],
-                    emissive: [em[0] * mat.emissive_strength, em[1] * mat.emissive_strength, em[2] * mat.emissive_strength, mat.roughness],
-                    checker: [cc[0], cc[1], cc[2], if mat.checker { mat.checker_scale } else { 0.0 }],
+                let gltf_tex_mat = if let MeshShape::Gltf { path } = shape {
+                    self.mesh_cache.get(path).filter(|a| a.has_textures).map(|a| {
+                        (a.base_color_factor, a.metallic_factor, a.roughness_factor, a.emissive_factor)
+                    })
+                } else {
+                    None
+                };
+                let inst = if let Some((bf, mf, rf, ef)) = gltf_tex_mat {
+                    ObjectInstance {
+                        model: model.to_cols_array_2d(),
+                        normal_c0: normal_mat.x_axis.to_array(),
+                        normal_c1: normal_mat.y_axis.to_array(),
+                        normal_c2: normal_mat.z_axis.to_array(),
+                        base_color: [bf[0], bf[1], bf[2], mf],
+                        emissive: [ef[0], ef[1], ef[2], rf],
+                        checker: [0.0, 0.0, 0.0, -1.0],
+                    }
+                } else {
+                    ObjectInstance {
+                        model: model.to_cols_array_2d(),
+                        normal_c0: normal_mat.x_axis.to_array(),
+                        normal_c1: normal_mat.y_axis.to_array(),
+                        normal_c2: normal_mat.z_axis.to_array(),
+                        base_color: [bc[0], bc[1], bc[2], mat.metallic],
+                        emissive: [em[0] * mat.emissive_strength, em[1] * mat.emissive_strength, em[2] * mat.emissive_strength, mat.roughness],
+                        checker: [cc[0], cc[1], cc[2], if mat.checker { mat.checker_scale } else { 0.0 }],
+                    }
                 };
 
                 if in_camera {
@@ -1293,7 +1556,6 @@ impl Renderer {
             }
         }
 
-        self.ensure_gltf_loaded(device, frame);
 
         // Pack all 3 passes into ONE contiguous GPU instance buffer write (O(unique meshes) draws!)
         self.scratch_upload.clear();
@@ -1403,8 +1665,19 @@ impl Renderer {
             });
             rp.set_pipeline(&self.main_pipeline);
             rp.set_bind_group(0, &self.global_bg, &[]);
+            rp.set_bind_group(1, &self.default_mat_bg, &[]);
+            let mut bound_gltf_slot: Option<u32> = None;
             for batch in &self.scratch_main_batches {
-                if let Some(mesh) = self.resolve_mesh_by_id(batch.mesh_id) {
+                if let Some((mesh, mat_bg)) = self.resolve_mesh_and_bg(batch.mesh_id) {
+                    let want_slot = if batch.mesh_id >= FIRST_GLTF_MESH_ID {
+                        Some((batch.mesh_id - FIRST_GLTF_MESH_ID) / 3)
+                    } else {
+                        None
+                    };
+                    if want_slot != bound_gltf_slot {
+                        rp.set_bind_group(1, mat_bg, &[]);
+                        bound_gltf_slot = want_slot;
+                    }
                     let off = (batch.start as u64) * inst_stride;
                     let len = (batch.count as u64) * inst_stride;
                     rp.set_vertex_buffer(0, mesh.vb.slice(..));
@@ -1704,6 +1977,28 @@ fn create_aa_tex(device: &wgpu::Device, width: u32, height: u32) -> (wgpu::Textu
     });
     let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
     (tex, view)
+}
+
+fn make_mat_bg(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    albedo_view: &wgpu::TextureView,
+    mr_view: &wgpu::TextureView,
+    normal_view: &wgpu::TextureView,
+    emissive_view: &wgpu::TextureView,
+    sampler: &wgpu::Sampler,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("esr_mat_bg"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(albedo_view) },
+            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(mr_view) },
+            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(normal_view) },
+            wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(emissive_view) },
+            wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(sampler) },
+        ],
+    })
 }
 
 fn make_global_bg(

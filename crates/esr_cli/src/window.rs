@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use esr_audio::AudioEngine;
 use esr_core::{EngineWorld, QualityPreset};
 use esr_physics::PhysicsWorld;
-use esr_render::Renderer;
+use esr_render::{DrsController, Renderer};
 use esr_script::ScriptRuntime;
 use glam::Vec3;
 use std::collections::HashSet;
@@ -58,6 +58,8 @@ struct LiveApp {
     scripts: ScriptRuntime,
     audio: AudioEngine,
     quality: QualityPreset,
+    drs: DrsController,
+    default_target_fps: u32,
     gpu: Option<GpuState>,
 
     // Free-cam state (scenes without follow_entity)
@@ -85,7 +87,7 @@ struct LiveApp {
 }
 
 impl LiveApp {
-    fn new(scene_path: PathBuf, quality_override: Option<QualityPreset>) -> Result<Self> {
+    fn new(scene_path: PathBuf, quality_override: Option<QualityPreset>, initial_scale: f32, target_fps: u32) -> Result<Self> {
         let mut world = EngineWorld::load_scene(&scene_path)?;
         let quality = quality_override.unwrap_or(world.environment.quality);
         world.environment.quality = quality;
@@ -114,6 +116,8 @@ impl LiveApp {
             scripts,
             audio,
             quality,
+            drs: DrsController::new(initial_scale, target_fps),
+            default_target_fps: target_fps.max(60),
             gpu: None,
             yaw,
             pitch,
@@ -290,7 +294,8 @@ impl ApplicationHandler for LiveApp {
         };
         surface.configure(&device, &config);
 
-        let renderer = Renderer::new(&device, &queue, &adapter_info, format, config.width, config.height, self.quality);
+        let mut renderer = Renderer::new(&device, &queue, &adapter_info, format, config.width, config.height, self.quality);
+        renderer.set_render_scale(&device, self.drs.current_scale());
         self.gpu = Some(GpuState { window, surface, config, device, queue, renderer });
         self.last_frame = Instant::now();
     }
@@ -371,6 +376,19 @@ impl ApplicationHandler for LiveApp {
                             self.set_quality(QualityPreset::High);
                         } else if code == KeyCode::KeyM {
                             self.audio.muted = !self.audio.muted;
+                        } else if code == KeyCode::Minus {
+                            let next = self.drs.set_manual_scale(self.drs.current_scale() - 0.05);
+                            if let Some(gpu) = &mut self.gpu {
+                                gpu.renderer.set_render_scale(&gpu.device, next);
+                            }
+                        } else if code == KeyCode::Equal {
+                            let next = self.drs.set_manual_scale(self.drs.current_scale() + 0.05);
+                            if let Some(gpu) = &mut self.gpu {
+                                gpu.renderer.set_render_scale(&gpu.device, next);
+                            }
+                        } else if code == KeyCode::Digit0 {
+                            let on = self.drs.toggle_enabled(self.default_target_fps);
+                            eprintln!("[speedr] Auto-DRS -> {}", if on { "ON" } else { "OFF" });
                         }
                         self.keys.insert(code);
                     } else {
@@ -428,22 +446,28 @@ impl ApplicationHandler for LiveApp {
                         Err(_) => return,
                     };
                     let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
+                    let render_start = Instant::now();
                     let stats = gpu.renderer.render_to_view(&gpu.device, &gpu.queue, &view, &mut self.world);
                     frame.present();
+                    let frame_ms = render_start.elapsed().as_secs_f32() * 1000.0;
+                    if let Some(next_scale) = self.drs.update(frame_ms) {
+                        gpu.renderer.set_render_scale(&gpu.device, next_scale);
+                    }
 
                     self.fps_frames += 1;
                     if now - self.fps_timer >= Duration::from_millis(500) {
                         let fps = self.fps_frames as f32 / (now - self.fps_timer).as_secs_f32();
                         let look_hint = if self.cursor_captured { "Look:ON (Tab/Esc unlock)" } else { "Click to Look" };
                         gpu.window.set_title(&format!(
-                            "{} | {:.0} FPS | {} draws ({} culled) | {} tris | {} lights | AA:{} | Q:{} | {}",
+                            "{} | {:.0} FPS | S:{:.0}%{} | {} draws ({} culled) | {} tris | {} lights | Q:{} | {}",
                             self.title_base,
                             fps,
+                            stats.render_scale * 100.0,
+                            if self.drs.is_enabled() { " DRS" } else { "" },
                             stats.draws,
                             stats.culled,
                             stats.triangles,
                             stats.point_lights,
-                            stats.aa_mode,
                             self.quality.label(),
                             look_hint,
                         ));
@@ -484,10 +508,10 @@ impl ApplicationHandler for LiveApp {
     }
 }
 
-pub fn run_window(scene_path: PathBuf, quality_override: Option<QualityPreset>) -> Result<()> {
+pub fn run_window(scene_path: PathBuf, quality_override: Option<QualityPreset>, initial_scale: f32, target_fps: u32) -> Result<()> {
     let event_loop = EventLoop::new().context("Failed to create window event loop")?;
     event_loop.set_control_flow(ControlFlow::Wait);
-    let mut app = LiveApp::new(scene_path, quality_override)?;
+    let mut app = LiveApp::new(scene_path, quality_override, initial_scale, target_fps)?;
     event_loop.run_app(&mut app).context("Event loop error")?;
     Ok(())
 }

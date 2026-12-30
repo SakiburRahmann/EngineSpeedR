@@ -29,6 +29,10 @@ enum Command {
         scene: PathBuf,
         #[arg(long)]
         quality: Option<String>,
+        #[arg(long, default_value_t = 1.0)]
+        scale: f32,
+        #[arg(long, default_value_t = 0)]
+        target_fps: u32,
     },
     /// Validate a scene TOML file and emit a JSON report
     Validate { scene: PathBuf },
@@ -129,9 +133,9 @@ fn parse_vec3(s: &str) -> Result<[f32; 3]> {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
-        Command::Run { scene, quality } => {
+        Command::Run { scene, quality, scale, target_fps } => {
             let q = quality.as_deref().map(QualityPreset::parse).transpose()?;
-            window::run_window(scene, q)?;
+            window::run_window(scene, q, scale, target_fps)?;
         }
         Command::Validate { scene } => {
             let sf = SceneFile::load(&scene)?;

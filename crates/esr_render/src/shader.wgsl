@@ -27,6 +27,12 @@ struct GlobalUniform {
 @group(0) @binding(2) var shadow_map_1: texture_depth_2d;
 @group(0) @binding(3) var shadow_sampler: sampler_comparison;
 
+@group(1) @binding(0) var albedo_tex: texture_2d<f32>;
+@group(1) @binding(1) var mr_tex: texture_2d<f32>;
+@group(1) @binding(2) var normal_tex: texture_2d<f32>;
+@group(1) @binding(3) var emissive_tex: texture_2d<f32>;
+@group(1) @binding(4) var mat_samp: sampler;
+
 struct VertexIn {
     @location(0) pos: vec3<f32>,
     @location(1) normal: vec3<f32>,
@@ -246,41 +252,74 @@ fn eval_sky(dir: vec3<f32>, include_sun: bool) -> vec3<f32> {
     return clamp(col, vec3<f32>(0.0), vec3<f32>(16.0));
 }
 
+fn perturb_normal_tbn(n: vec3<f32>, world_pos: vec3<f32>, uv: vec2<f32>, map_n: vec3<f32>) -> vec3<f32> {
+    let dp1 = dpdx(world_pos);
+    let dp2 = dpdy(world_pos);
+    let duv1 = dpdx(uv);
+    let duv2 = dpdy(uv);
+    let dp2perp = cross(dp2, n);
+    let dp1perp = cross(n, dp1);
+    let t = dp2perp * duv1.x + dp1perp * duv2.x;
+    let b = dp2perp * duv1.y + dp1perp * duv2.y;
+    let max_len = max(dot(t, t), dot(b, b));
+    if (max_len < 1e-8) {
+        return n;
+    }
+    let invmax = inverseSqrt(max_len);
+    let tbn = mat3x3<f32>(t * invmax, b * invmax, n);
+    return normalize(tbn * map_n);
+}
+
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
-    let n_geom = normalize(in.world_normal);
-    let metallic = in.base_color.w;
+    let n_base = normalize(in.world_normal);
+    var n_geom = n_base;
+    var metallic = in.base_color.w;
     var roughness = clamp(in.emissive.w, 0.04, 1.0);
-    let emissive = in.emissive.xyz;
+    var emissive = in.emissive.xyz;
+    var albedo = in.base_color.xyz;
+    let is_textured = in.checker.w < -0.5;
     let is_emissive = dot(emissive, emissive) > 0.05;
 
-    var albedo = in.base_color.xyz;
-    let abs_n = abs(n_geom);
-    var grain_uv = in.world_pos.xz;
-    if (abs_n.x > abs_n.y && abs_n.x > abs_n.z) {
-        grain_uv = in.world_pos.zy;
-    } else if (abs_n.z > abs_n.y) {
-        grain_uv = in.world_pos.xy;
-    }
-    let micro_grain = fbm2(grain_uv * 2.6);
-    let fine_grain = value_noise(grain_uv * 16.0);
+    if (is_textured) {
+        // Real glTF PBR texture sampling (mipmapped, linear-light albedo/emissive, glTF MR packing)
+        let tex_a = textureSample(albedo_tex, mat_samp, in.uv).rgb;
+        let tex_mr = textureSample(mr_tex, mat_samp, in.uv);
+        let tex_n = textureSample(normal_tex, mat_samp, in.uv).xyz * 2.0 - 1.0;
+        let tex_e = textureSample(emissive_tex, mat_samp, in.uv).rgb;
+        albedo = albedo * tex_a;
+        roughness = clamp(roughness * tex_mr.g, 0.04, 1.0);
+        metallic = clamp(metallic * tex_mr.b, 0.0, 1.0);
+        emissive = emissive * tex_e;
+        n_geom = perturb_normal_tbn(n_base, in.world_pos, in.uv, tex_n);
+    } else {
+        let abs_n = abs(n_base);
+        var grain_uv = in.world_pos.xz;
+        if (abs_n.x > abs_n.y && abs_n.x > abs_n.z) {
+            grain_uv = in.world_pos.zy;
+        } else if (abs_n.z > abs_n.y) {
+            grain_uv = in.world_pos.xy;
+        }
+        let micro_grain = fbm2(grain_uv * 2.6);
+        let fine_grain = value_noise(grain_uv * 16.0);
 
-    if (in.checker.w > 0.0) {
-        let s = in.checker.w;
-        let cx = floor(in.world_pos.x * s);
-        let cz = floor(in.world_pos.z * s);
-        let pattern = ((cx + cz) % 2.0 + 2.0) % 2.0;
-        let base_col = mix(albedo, in.checker.xyz, step(0.5, pattern));
-        let fp = abs(fract(in.world_pos.xz * s) - 0.5);
-        let fw = max(fwidth(in.world_pos.x * s), fwidth(in.world_pos.z * s));
-        let grout = smoothstep(0.472 - fw, 0.494 + fw * 0.5, max(fp.x, fp.y));
-        let stone_var = mix(0.90, 1.10, micro_grain) * mix(0.96, 1.04, fine_grain);
-        albedo = mix(base_col * stone_var, base_col * 0.58, grout * 0.85);
-        roughness = clamp(roughness + (micro_grain - 0.5) * 0.14 + grout * 0.25, 0.06, 0.96);
-    } else if (!is_emissive) {
-        let var_amt = select(0.08, 0.05, metallic > 0.5);
-        albedo = albedo * mix(1.0 - var_amt, 1.0 + var_amt, micro_grain);
-        roughness = clamp(roughness + (micro_grain - 0.5) * 0.08 + (fine_grain - 0.5) * 0.03, 0.04, 0.98);
+        if (in.checker.w > 0.0) {
+            let s = in.checker.w;
+            let cx = floor(in.world_pos.x * s);
+            let cz = floor(in.world_pos.z * s);
+            let pattern = ((cx + cz) % 2.0 + 2.0) % 2.0;
+            let base_col = mix(albedo, in.checker.xyz, step(0.5, pattern));
+            let fp = abs(fract(in.world_pos.xz * s) - 0.5);
+            let fw = max(fwidth(in.world_pos.x * s), fwidth(in.world_pos.z * s));
+            let grout = smoothstep(0.472 - fw, 0.494 + fw * 0.5, max(fp.x, fp.y));
+            let stone_var = mix(0.90, 1.10, micro_grain) * mix(0.96, 1.04, fine_grain);
+            albedo = mix(base_col * stone_var, base_col * 0.58, grout * 0.85);
+            roughness = clamp(roughness + (micro_grain - 0.5) * 0.14 + grout * 0.25, 0.06, 0.96);
+        } else if (!is_emissive) {
+            let var_amt = select(0.08, 0.05, metallic > 0.5);
+            albedo = albedo * mix(1.0 - var_amt, 1.0 + var_amt, micro_grain);
+            roughness = clamp(roughness + (micro_grain - 0.5) * 0.08 + (fine_grain - 0.5) * 0.03, 0.04, 0.98);
+        }
     }
 
     // Geometric specular anti-aliasing (Toksvig-style) prevents harsh sparkling on sharp curved edges
@@ -347,7 +386,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let rim_col = mix(globals.sky_horizon.xyz, globals.light_color.xyz * 0.6, max(dot(refl, l), 0.0) * shadow) * rim;
 
     var final_emissive = emissive;
-    if (is_emissive && in.checker.w <= 0.0) {
+    if (is_emissive && !is_textured && in.checker.w <= 0.0) {
         let fres_core = pow(clamp(1.0 - n_dot_v, 0.0, 1.0), 1.85);
         final_emissive = emissive * mix(0.58, 1.42, fres_core);
     }
