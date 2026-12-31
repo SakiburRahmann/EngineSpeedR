@@ -30,7 +30,7 @@ impl HeadlessContext {
         let (device, queue) = pollster::block_on(adapter.request_device(
             &wgpu::DeviceDescriptor {
                 label: Some("esr_headless_device"),
-                required_features: wgpu::Features::empty(),
+                required_features: adapter.features() & wgpu::Features::RG11B10UFLOAT_RENDERABLE,
                 required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
                 memory_hints: wgpu::MemoryHints::MemoryUsage,
             },

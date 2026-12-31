@@ -183,6 +183,15 @@ pub struct PointLight {
     pub color: [f32; 3],
     pub intensity: f32,
     pub range: f32,
+    /// Optional spotlight (torch) world direction. When `None`, shines omnidirectionally.
+    #[serde(default)]
+    pub spot_dir: Option<[f32; 3]>,
+    /// Optional spotlight inner full-intensity cone half-angle in degrees.
+    #[serde(default)]
+    pub inner_cone_deg: Option<f32>,
+    /// Optional spotlight outer cutoff cone half-angle in degrees.
+    #[serde(default)]
+    pub outer_cone_deg: Option<f32>,
 }
 
 impl Default for PointLight {
@@ -191,6 +200,9 @@ impl Default for PointLight {
             color: [1.0, 0.9, 0.7],
             intensity: 8.0,
             range: 14.0,
+            spot_dir: None,
+            inner_cone_deg: None,
+            outer_cone_deg: None,
         }
     }
 }

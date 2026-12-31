@@ -266,6 +266,9 @@ impl ScriptRuntime {
                             color: [r as f32, g as f32, b as f32],
                             intensity: 9.0,
                             range: 9.0,
+                            spot_dir: None,
+                            inner_cone_deg: None,
+                            outer_cone_deg: None,
                         }),
                         spin: None,
                         bob: Some(esr_core::Bob {
