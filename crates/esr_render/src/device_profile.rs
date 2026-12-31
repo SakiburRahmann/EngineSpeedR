@@ -22,13 +22,13 @@ pub struct DeviceProfile {
     pub csm_near_res: u32,
     /// Far CSM shadow map resolution (sized independently to save VRAM).
     pub csm_far_res: u32,
-    /// Environment cubemap face resolution (power-of-two, scaled by GPU tier & CPU cores).
+    /// Environment cubemap face resolution (power-of-two, GPU-rendered with Rg11b10Ufloat when available).
     pub env_cube_size: u32,
-    /// Divisor for AO / contact / volumetric buffers relative to internal resolution (1, 2, or 4).
+    /// Divisor for AO / contact buffers relative to internal resolution (1, 2, or 4).
     pub ao_divisor: u32,
     /// Divisor for Bloom buffers relative to internal resolution (2 or 4).
     pub bloom_divisor: u32,
-    /// Shadow PCF filter mode: 0 = 4-tap bilinear, 1 = 9-tap tent, 2 = 16-tap 8x8 Gaussian, 3 = 25-tap 10x10 Gaussian.
+    /// Shadow PCF filter mode: 0 = 4-tap bilinear, 1 = 8-tap rotated Vogel, 2 = Early-out PCSS 12-tap Vogel, 3 = Early-out PCSS 16-tap Vogel.
     pub shadow_filter_mode: u32,
     /// Volumetric sun-shaft raymarch step count (0 disables).
     pub vol_steps: u32,
@@ -53,8 +53,6 @@ impl DeviceProfile {
     }
 
     pub fn ao_size(self, rw: u32, rh: u32) -> (u32, u32) {
-        // Above 1080p, automatically step divisor up one tier (2 -> 4) on Integrated/Minimal
-        // to stay bandwidth-efficient at 4K/5K while preserving crisp crevice detail.
         let eff_div = if (rw > 1920 || rh > 1080) && matches!(self.tier, DeviceTier::Minimal | DeviceTier::Integrated) {
             self.ao_divisor.max(4)
         } else if rw > 1920 || rh > 1080 {
@@ -63,6 +61,13 @@ impl DeviceProfile {
             self.ao_divisor.max(1)
         };
         ((rw / eff_div).max(1), (rh / eff_div).max(1))
+    }
+
+    /// Quarter-res volumetric buffer (half of AO size on Integrated/Mainstream) for silky-smooth, ultra-cheap 3D shafts.
+    pub fn vol_size(self, rw: u32, rh: u32) -> (u32, u32) {
+        let (aw, ah) = self.ao_size(rw, rh);
+        let div = if aw > 640 || ah > 360 { 2 } else { 1 };
+        ((aw / div).max(1), (ah / div).max(1))
     }
 
     pub fn bloom_size(self, rw: u32, rh: u32) -> (u32, u32) {
@@ -110,34 +115,31 @@ pub fn build_profile(
     let tier = classify_device(adapter_info, limits.max_texture_dimension_2d, limits.max_buffer_size);
     let cap_tex = |want: u32| -> u32 {
         let clamped = want.min(limits.max_texture_dimension_2d.max(512));
-        // Round down to power-of-two for clean mip chains and cache alignment.
         1u32 << clamped.ilog2()
     };
 
     let (c0_want, c1_want, env_want, ao_div, bloom_div, shadow_mode, vol_steps, rec_scale) =
         match (tier, quality_level) {
             // --- Minimal (software / virtual / very constrained limits) ---
-            (DeviceTier::Minimal, 0) => (512, 512, 64, 4, 4, 0, 0, 0.75),
-            (DeviceTier::Minimal, 1) => (1024, 512, 64, 4, 4, 1, 0, 0.85),
-            (DeviceTier::Minimal, _) => (1024, 512, 128, 4, 4, 1, 6, 1.0),
+            (DeviceTier::Minimal, 0) => (512, 512, 128, 4, 4, 0, 0, 0.75),
+            (DeviceTier::Minimal, 1) => (1024, 512, 128, 4, 4, 1, 0, 0.85),
+            (DeviceTier::Minimal, _) => (1024, 512, 256, 4, 4, 1, 8, 1.0),
 
             // --- Integrated (laptop APUs, UHD/Iris, mobile-class unified memory) ---
-            (DeviceTier::Integrated, 0) => (1024, 512, 128, 4, 4, 0, 0, 1.0),
-            (DeviceTier::Integrated, 1) => (2048, 1024, 128, 2, 2, 1, 8, 1.0),
-            (DeviceTier::Integrated, _) => {
-                let env = if cpu_threads >= 6 { 256 } else { 128 };
-                (4096, 1024, env, 2, 2, 2, 10, 1.0)
-            }
+            // GPU-rendered 512x512 Rg11b10Ufloat cubemap is only 8 MB total (all 10 mips!) — 4x sharper reflections!
+            (DeviceTier::Integrated, 0) => (1024, 512, 256, 4, 4, 0, 0, 1.0),
+            (DeviceTier::Integrated, 1) => (2048, 1024, 256, 2, 2, 1, 10, 1.0),
+            (DeviceTier::Integrated, _) => (4096, 1024, 512, 2, 2, 2, 12, 1.0),
 
             // --- Mainstream discrete GPU ---
-            (DeviceTier::Mainstream, 0) => (2048, 1024, 128, 2, 2, 1, 0, 1.0),
-            (DeviceTier::Mainstream, 1) => (2048, 1024, 256, 2, 2, 2, 10, 1.0),
-            (DeviceTier::Mainstream, _) => (4096, 2048, 256, 2, 2, 3, 12, 1.0),
+            (DeviceTier::Mainstream, 0) => (2048, 1024, 256, 2, 2, 1, 0, 1.0),
+            (DeviceTier::Mainstream, 1) => (2048, 1024, 512, 2, 2, 2, 12, 1.0),
+            (DeviceTier::Mainstream, _) => (4096, 2048, 512, 2, 2, 3, 16, 1.0),
 
             // --- Enthusiast discrete GPU ---
             (DeviceTier::Enthusiast, 0) => (2048, 1024, 256, 2, 2, 1, 0, 1.0),
-            (DeviceTier::Enthusiast, 1) => (4096, 2048, 256, 2, 2, 2, 12, 1.0),
-            (DeviceTier::Enthusiast, _) => (4096, 4096, 256, 1, 2, 3, 16, 1.0),
+            (DeviceTier::Enthusiast, 1) => (4096, 2048, 512, 2, 2, 2, 14, 1.0),
+            (DeviceTier::Enthusiast, _) => (4096, 4096, 512, 1, 2, 3, 18, 1.0),
         };
 
     DeviceProfile {
@@ -180,6 +182,7 @@ mod tests {
         assert_eq!(p.csm_near_res, 4096);
         assert!(p.csm_far_res <= 1024);
         assert!(p.csm_far_res < p.csm_near_res);
+        assert_eq!(p.env_cube_size, 512);
     }
 
     #[test]

@@ -1,9 +1,9 @@
 use glam::{Mat4, Vec3};
 
-pub const CSM_CASCADE_NEAR_EXTENT: f32 = 9.0;
-pub const CSM_CASCADE_FAR_EXTENT: f32 = 36.0;
+pub const CSM_CASCADE_NEAR_EXTENT: f32 = 10.5;
+pub const CSM_CASCADE_FAR_EXTENT: f32 = 28.0;
 /// Maximum room half-extent (in meters) that locks Cascade 0 permanently to the room volume.
-pub const CSM_SCENE_FIT_MAX_EXTENT: f32 = 13.5;
+pub const CSM_SCENE_FIT_MAX_EXTENT: f32 = 14.0;
 
 #[derive(Clone, Copy, Debug)]
 pub struct CascadeMatrices {
@@ -19,6 +19,18 @@ pub struct CascadeMatrices {
     pub room_locked: bool,
 }
 
+/// Roll the shadow-map XY axes by 26.5 deg around the sun ray so orthogonal X/Y/Z walls,
+/// louvers, and pillars never align near 0 deg with the texel grid (eliminating periodic
+/// sawtooth waves on straight edges across every camera angle).
+#[inline]
+fn stable_shadow_up(dir: Vec3) -> Vec3 {
+    let base_up = if dir.y.abs() > 0.96 { Vec3::Z } else { Vec3::Y };
+    let r0 = base_up.cross(dir).normalize_or(Vec3::X);
+    let u0 = dir.cross(r0).normalize_or(Vec3::Y);
+    let (s, c) = 26.5f32.to_radians().sin_cos();
+    (u0 * c + r0 * s).normalize()
+}
+
 /// Compute a texel-snapped, zenith-safe orthographic light matrix focused on `focus`.
 /// Returns `(view_proj, depth_span)` so the fragment shader can compute exact world-space
 /// normal-offset & receiver depth bias instead of hardcoded NDC biases that cause peter-panning.
@@ -29,12 +41,11 @@ pub fn compute_shadow_matrix_with_span(
     cascade_res: u32,
 ) -> (Mat4, f32) {
     let dir = to_light.normalize_or(Vec3::new(0.4, 0.85, 0.35).normalize());
-    let up = if dir.y.abs() > 0.96 { Vec3::Z } else { Vec3::Y };
-    // Extra pullback along the sun vector keeps tall buildings/roofs inside the depth slab
-    // even when viewing from high altitude.
-    let dist = extent * 2.0 + 36.0;
+    let up = stable_shadow_up(dir);
+    // Tighter pullback nearly doubles Depth32Float precision vs a 250 m slab while keeping tall roofs inside.
+    let dist = extent * 1.45 + 18.0;
     let z_near = 1.0;
-    let z_far = dist * 2.0 + 36.0;
+    let z_far = dist * 2.0 + 18.0;
     let eye = focus + dir * dist;
     let view = Mat4::look_at_rh(eye, focus, up);
     let mut proj = Mat4::orthographic_rh(-extent, extent, -extent, extent, z_near, z_far);
@@ -58,7 +69,7 @@ pub fn compute_shadow_matrix(to_light: Vec3, focus: Vec3, extent: f32, cascade_r
 /// Compute the tightest light-space square half-extent enclosing an AABB.
 fn light_space_half_extent(to_light: Vec3, center: Vec3, bmin: Vec3, bmax: Vec3) -> f32 {
     let dir = to_light.normalize_or(Vec3::new(0.4, 0.85, 0.35).normalize());
-    let up = if dir.y.abs() > 0.96 { Vec3::Z } else { Vec3::Y };
+    let up = stable_shadow_up(dir);
     let view = Mat4::look_at_rh(center + dir * 20.0, center, up);
     let mut max_xy = 1.0f32;
     for ix in 0..2 {
@@ -84,8 +95,6 @@ pub fn compute_ground_anchored_focus(cam_pos: Vec3, cam_target: Vec3, forward: V
         let hit = cam_pos + dir * t;
         Vec3::new(hit.x, 0.0, hit.z)
     } else {
-        // Anchor near the camera foreground instead of far ahead at cam_target so objects
-        // right in front of the player never fall out of Cascade 0 when rotating the camera!
         let fwd_dist = (cam_target - cam_pos).length().clamp(1.0, 4.0);
         let p = cam_pos + dir * fwd_dist;
         Vec3::new(p.x, p.y.clamp(-2.0, 18.0), p.z)
@@ -93,9 +102,11 @@ pub fn compute_ground_anchored_focus(cam_pos: Vec3, cam_target: Vec3, forward: V
 }
 
 /// Compute 2-cascade CSM matrices with independent near/far resolutions.
-/// When inside an enclosed room that fits within `CSM_SCENE_FIT_MAX_EXTENT`, Cascade 0
-/// locks statically to the room volume — eliminating shadow swimming, popping into
+/// When inside (or right at the threshold of) an enclosed room that fits within `CSM_SCENE_FIT_MAX_EXTENT`,
+/// Cascade 0 locks statically to the room volume — eliminating shadow swimming, popping into
 /// Cascade 1 on camera rotation, and per-frame Cascade 0 redraw cost!
+/// When the camera walks outside the room, Cascade 0 smoothly follows the player tightly so
+/// exterior ground shadows stay razor-sharp instead of dropping into Cascade 1.
 pub fn compute_csm_matrices_smart(
     to_light: Vec3,
     cam_pos: Vec3,
@@ -108,17 +119,18 @@ pub fn compute_csm_matrices_smart(
     let fwd = Vec3::new(forward.x, 0.0, forward.z).normalize_or(Vec3::ZERO);
     let anchor = compute_ground_anchored_focus(cam_pos, cam_target, forward);
 
-    // Lock Cascade 0 tightly to the room when the camera is inside or overlooking it
+    // Lock Cascade 0 tightly to the room when camera is inside or around the exterior doorway/windows
     if let Some((rmin, rmax)) = room_bounds {
-        let pad = Vec3::new(0.45, 0.45, 0.45);
+        let pad = Vec3::new(0.25, 0.25, 0.25);
         let bmin = rmin - pad;
         let bmax = rmax + pad;
         let center = (bmin + bmax) * 0.5;
-        let fit_ext = (light_space_half_extent(to_light, center, bmin, bmax) * 1.04).max(4.0);
-        let cam_dist = cam_pos.distance(center);
-        if fit_ext <= CSM_SCENE_FIT_MAX_EXTENT && cam_dist <= fit_ext * 2.2 {
+        let fit_ext = (light_space_half_extent(to_light, center, bmin, bmax) * 1.015).max(4.0);
+        let d_out = (bmin - cam_pos).max(cam_pos - bmax).max(Vec3::ZERO).length();
+        let cam_near_room = d_out <= 0.35 && cam_pos.y <= bmax.y + 0.5;
+        if fit_ext <= CSM_SCENE_FIT_MAX_EXTENT && cam_near_room {
             let (near, near_depth_span) = compute_shadow_matrix_with_span(to_light, center, fit_ext, near_res);
-            let far_ext = CSM_CASCADE_FAR_EXTENT.max(fit_ext * 2.5);
+            let far_ext = (fit_ext * 1.85).max(16.0).min(24.0);
             let (far, far_depth_span) = compute_shadow_matrix_with_span(to_light, center, far_ext, far_res);
             return CascadeMatrices {
                 near,
@@ -134,14 +146,13 @@ pub fn compute_csm_matrices_smart(
         }
     }
 
-    // Open-world / high-altitude fallback: keep foreground tightly centered inside Cascade 0
-    // so moving/turning the camera never drops nearby geometry into coarse Cascade 1!
+    // Open-world / exterior / high-altitude: keep Cascade 0 tightly focused around the player view!
     let near_ext = CSM_CASCADE_NEAR_EXTENT;
     let far_ext = CSM_CASCADE_FAR_EXTENT;
     let near_focus = if cam_pos.y > 6.0 {
         anchor
     } else {
-        cam_pos + fwd * (near_ext * 0.35)
+        cam_pos + fwd * (near_ext * 0.62)
     };
     let far_focus = anchor + fwd * 10.0;
     let (near, near_depth_span) = compute_shadow_matrix_with_span(to_light, near_focus, near_ext, near_res);
@@ -243,7 +254,6 @@ mod tests {
         );
         assert!(c_a.room_locked && c_b.room_locked);
         assert!((c_a.near - c_b.near).abs_diff_eq(Mat4::ZERO, 1e-6));
-        // West wall & bench corners must stay strictly inside Cascade 0 NDC [-1, 1]
         for pt in [
             Vec3::new(-7.9, 2.0, 0.0),
             Vec3::new(0.4, 0.5, -4.4),

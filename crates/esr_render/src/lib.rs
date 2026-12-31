@@ -170,7 +170,15 @@ struct AoUniform {
     camera_pos: [f32; 4],   // xyz = cam pos, w = full_w
     light_dir: [f32; 4],    // xyz = dir toward sun, w = full_h
     ao_params: [f32; 4],    // x = ao_strength, y = contact_shadow_len, z = 1/ao_w, w = 1/ao_h
-    vol_params: [f32; 4],   // x = vol_strength, y = sigma, z = vol_steps, w = 1/cascade0_res
+    vol_params: [f32; 4],   // x = vol_strength, y = 1/vol_w, z = vol_steps, w = 1/vol_h
+    room_min: [f32; 4],     // xyz = enclosed room AABB min
+    room_max: [f32; 4],     // xyz = enclosed room AABB max, w = 1.0 if enclosed
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct PrefilterUniform {
+    face_roughness: [f32; 4], // x = face, y = roughness, z = sample_count, w = src_size
 }
 
 #[repr(C)]
@@ -431,6 +439,7 @@ pub struct Renderer {
     env_sampler: wgpu::Sampler,
     env_probe_hash: u64,
     env_probe_valid: bool,
+    env_probe_gpu_dirty: bool,
     env_probe_last_frame: u64,
     env_box_min: [f32; 4],
     env_box_max: [f32; 4],
@@ -486,6 +495,39 @@ pub struct Renderer {
     ao_buf: wgpu::Buffer,
     ao_bg: wgpu::BindGroup,
     ao_blur_bg: wgpu::BindGroup,
+    ao_blur_v_bg: wgpu::BindGroup,
+    vol_a_tex: wgpu::Texture,
+    vol_a_view: wgpu::TextureView,
+    vol_b_tex: wgpu::Texture,
+    vol_b_view: wgpu::TextureView,
+    _vol_zero_tex: wgpu::Texture,
+    vol_zero_view: wgpu::TextureView,
+    vol_blur_h_bg: wgpu::BindGroup,
+    vol_blur_v_bg: wgpu::BindGroup,
+
+    probe_global_bgl: wgpu::BindGroupLayout,
+    probe_ds_bgl: wgpu::BindGroupLayout,
+    probe_pf_bgl: wgpu::BindGroupLayout,
+    probe_color_pipeline: wgpu::RenderPipeline,
+    probe_planar_pipeline: wgpu::RenderPipeline,
+    probe_sky_pipeline: wgpu::RenderPipeline,
+    probe_ds_pipeline: wgpu::RenderPipeline,
+    probe_box_ds_pipeline: wgpu::RenderPipeline,
+    probe_pf_pipeline: wgpu::RenderPipeline,
+    planar_blur_h_pipeline: wgpu::RenderPipeline,
+    planar_blur_v_pipeline: wgpu::RenderPipeline,
+
+    planar_tex: wgpu::Texture,
+    planar_view: wgpu::TextureView,
+    planar_mip_views: [wgpu::TextureView; 4],
+    planar_tmp_tex: wgpu::Texture,
+    planar_tmp_mip_views: [wgpu::TextureView; 4],
+    planar_depth_tex: wgpu::Texture,
+    planar_depth_view: wgpu::TextureView,
+    planar_blur_h_bgs: [wgpu::BindGroup; 3],
+    planar_blur_v_bgs: [wgpu::BindGroup; 3],
+    planar_global_buf: wgpu::Buffer,
+    planar_global_bg: wgpu::BindGroup,
 
     shadow_pipeline_0: wgpu::RenderPipeline,
     shadow_pipeline_1: wgpu::RenderPipeline,
@@ -496,6 +538,10 @@ pub struct Renderer {
     particle_pipeline: wgpu::RenderPipeline,
     ao_pipeline: wgpu::RenderPipeline,
     ao_blur_pipeline: wgpu::RenderPipeline,
+    ao_blur_v_pipeline: wgpu::RenderPipeline,
+    vol_raw_pipeline: wgpu::RenderPipeline,
+    vol_blur_h_pipeline: wgpu::RenderPipeline,
+    vol_blur_v_pipeline: wgpu::RenderPipeline,
     bright_pipeline: wgpu::RenderPipeline,
     blur_pipeline: wgpu::RenderPipeline,
     composite_pipeline: wgpu::RenderPipeline,
@@ -537,6 +583,8 @@ pub struct Renderer {
     scratch_main_batches: Vec<DrawBatch>,
     scratch_c0_batches: Vec<DrawBatch>,
     scratch_c1_batches: Vec<DrawBatch>,
+    scratch_planar: Vec<(u32, ObjectInstance)>,
+    scratch_planar_batches: Vec<DrawBatch>,
     scratch_pl_candidates: Vec<(f32, PointLightGpu)>,
     scratch_particles: Vec<ParticleInstance>,
     scratch_hud: Vec<HudVert>,
@@ -617,7 +665,7 @@ impl Renderer {
             mipmap_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        let (env_cube_tex, env_cube_view) = create_env_cube_tex(device, env_cube_size, env_mip_count);
+        let (env_cube_tex, env_cube_view) = create_env_cube_tex(device, hdr_format, env_cube_size, env_mip_count);
         let (irrad_vol_tex, irrad_vol_view) = create_irrad_vol_tex(device);
         let brdf_data = ibl::generate_brdf_lut(ibl::BRDF_LUT_SIZE);
         let (brdf_lut_tex, brdf_lut_view) = create_brdf_lut_tex(device, queue, &brdf_data);
@@ -693,6 +741,16 @@ impl Renderer {
                     ty: wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Float { filterable: true },
                         view_dimension: wgpu::TextureViewDimension::D3,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 8,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
                         multisampled: false,
                     },
                     count: None,
@@ -774,7 +832,11 @@ impl Renderer {
                 resource: global_buf.as_entire_binding(),
             }],
         });
-        let global_bg = make_global_bg(device, &global_bgl, &global_buf, &shadow_view_0, &shadow_view_1, &shadow_sampler, &env_cube_view, &brdf_lut_view, &env_sampler, &irrad_vol_view);
+        let (planar_w, planar_h) = planar_size(width, height);
+        let (planar_tex, planar_view, planar_mip_views) = create_planar_tex(device, "esr_planar", hdr_format, planar_w, planar_h);
+        let (planar_tmp_tex, _planar_tmp_view, planar_tmp_mip_views) = create_planar_tex(device, "esr_planar_tmp", hdr_format, planar_w, planar_h);
+        let (planar_depth_tex, planar_depth_view) = create_depth_tex(device, planar_w, planar_h);
+        let global_bg = make_global_bg(device, &global_bgl, &global_buf, &shadow_view_0, &shadow_view_1, &shadow_sampler, &env_cube_view, &brdf_lut_view, &env_sampler, &irrad_vol_view, &planar_view);
 
         let shadow_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("esr_shadow_layout"),
@@ -933,6 +995,16 @@ impl Renderer {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
         let ao_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -941,7 +1013,288 @@ impl Renderer {
             push_constant_ranges: &[],
         });
         let ao_pipeline = make_post_pipeline(device, &ao_layout, &ao_shader, "fs_ao_raw", wgpu::TextureFormat::Rgba8Unorm);
-        let ao_blur_pipeline = make_post_pipeline(device, &ao_layout, &ao_shader, "fs_ao_blur", wgpu::TextureFormat::Rgba8Unorm);
+        let ao_blur_pipeline = make_post_pipeline(device, &ao_layout, &ao_shader, "fs_ao_blur_h", wgpu::TextureFormat::Rgba8Unorm);
+        let ao_blur_v_pipeline = make_post_pipeline(device, &ao_layout, &ao_shader, "fs_ao_blur_v", wgpu::TextureFormat::Rgba8Unorm);
+        let vol_raw_pipeline = make_post_pipeline(device, &ao_layout, &ao_shader, "fs_vol_raw", wgpu::TextureFormat::Rg16Float);
+        let vol_blur_h_pipeline = make_post_pipeline(device, &ao_layout, &ao_shader, "fs_vol_blur_h", wgpu::TextureFormat::Rg16Float);
+        let vol_blur_v_pipeline = make_post_pipeline(device, &ao_layout, &ao_shader, "fs_vol_blur_v", wgpu::TextureFormat::Rg16Float);
+
+        // GPU SSAA Cubemap Probe Capture + GGX Prefilter Pipelines
+        let probe_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("esr_probe_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("probe.wgsl").into()),
+        });
+        let probe_global_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("esr_probe_global_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D3,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let probe_scene_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("esr_probe_scene_layout"),
+            bind_group_layouts: &[&probe_global_bgl, &mat_bgl],
+            push_constant_ranges: &[],
+        });
+        let probe_color_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("esr_probe_color_pipeline"),
+            layout: Some(&probe_scene_layout),
+            vertex: wgpu::VertexState {
+                module: &probe_shader,
+                entry_point: Some("vs_probe"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[Vertex::desc(), ObjectInstance::desc()],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &probe_shader,
+                entry_point: Some("fs_probe"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: hdr_format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: Some(wgpu::Face::Back),
+                front_face: wgpu::FrontFace::Ccw,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: true,
+                depth_compare: wgpu::CompareFunction::Less,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+        // Proper look_at_rh mirror camera (det = +1) preserves triangle winding; keep Back-face culling!
+        let probe_planar_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("esr_probe_planar_pipeline"),
+            layout: Some(&probe_scene_layout),
+            vertex: wgpu::VertexState {
+                module: &probe_shader,
+                entry_point: Some("vs_probe"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[Vertex::desc(), ObjectInstance::desc()],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &probe_shader,
+                entry_point: Some("fs_probe"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: hdr_format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: Some(wgpu::Face::Back),
+                front_face: wgpu::FrontFace::Ccw,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: true,
+                depth_compare: wgpu::CompareFunction::Less,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+        let probe_sky_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("esr_probe_sky_pipeline"),
+            layout: Some(&probe_scene_layout),
+            vertex: wgpu::VertexState {
+                module: &probe_shader,
+                entry_point: Some("vs_probe_sky"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &probe_shader,
+                entry_point: Some("fs_probe_sky"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: hdr_format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: false,
+                depth_compare: wgpu::CompareFunction::LessEqual,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+        let probe_ds_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("esr_probe_ds_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let probe_ds_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("esr_probe_ds_layout"),
+            bind_group_layouts: &[&probe_ds_bgl],
+            push_constant_ranges: &[],
+        });
+        let probe_ds_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("esr_probe_ds_pipeline"),
+            layout: Some(&probe_ds_layout),
+            vertex: wgpu::VertexState {
+                module: &probe_shader,
+                entry_point: Some("vs_quad"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &probe_shader,
+                entry_point: Some("fs_downsample"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: hdr_format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+        let probe_box_ds_pipeline = make_probe_quad_pipeline(device, &probe_ds_layout, &probe_shader, "fs_box_ds", hdr_format);
+        let planar_blur_h_pipeline = make_probe_quad_pipeline(device, &probe_ds_layout, &probe_shader, "fs_planar_blur_h", hdr_format);
+        let planar_blur_v_pipeline = make_probe_quad_pipeline(device, &probe_ds_layout, &probe_shader, "fs_planar_blur_v", hdr_format);
+        let probe_pf_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("esr_probe_pf_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::Cube,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let probe_pf_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("esr_probe_pf_layout"),
+            bind_group_layouts: &[&probe_pf_bgl],
+            push_constant_ranges: &[],
+        });
+        let probe_pf_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("esr_probe_pf_pipeline"),
+            layout: Some(&probe_pf_layout),
+            vertex: wgpu::VertexState {
+                module: &probe_shader,
+                entry_point: Some("vs_quad"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &probe_shader,
+                entry_point: Some("fs_prefilter"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: hdr_format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
 
         let hud_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("esr_hud_bgl"),
@@ -1173,6 +1526,7 @@ impl Renderer {
         let (hdr_tex, hdr_view) = create_hdr_tex(device, "esr_hdr", hdr_format, width, height);
         let (bw, bh) = profile.bloom_size(width, height);
         let (aw, ah) = profile.ao_size(width, height);
+        let (vw, vh) = profile.vol_size(width, height);
         let (bloom_a_tex, bloom_a_view) = create_hdr_tex(device, "esr_bloom_a", hdr_format, bw, bh);
         let (bloom_b_tex, bloom_b_view) = create_hdr_tex(device, "esr_bloom_b", hdr_format, bw, bh);
         let (aa_tex, aa_view) = create_aa_tex(device, width, height);
@@ -1199,13 +1553,28 @@ impl Renderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let ao_bg = make_ao_bg(device, &ao_bgl, &ao_buf, &depth_view, &ao_white_view, &linear_sampler, &shadow_view_0, &shadow_sampler);
-        let ao_blur_bg = make_ao_bg(device, &ao_bgl, &ao_buf, &depth_view, &ao_a_view, &linear_sampler, &shadow_view_0, &shadow_sampler);
+        let (vol_a_tex, vol_a_view) = create_vol_tex(device, "esr_vol_a", vw, vh);
+        let (vol_b_tex, vol_b_view) = create_vol_tex(device, "esr_vol_b", vw, vh);
+        let (vol_zero_tex, vol_zero_view) = create_vol_zero_tex(device, queue);
+        let ao_bg = make_ao_bg(device, &ao_bgl, &ao_buf, &depth_view, &ao_white_view, &linear_sampler, &shadow_view_0, &shadow_sampler, &vol_zero_view);
+        let ao_blur_bg = make_ao_bg(device, &ao_bgl, &ao_buf, &depth_view, &ao_a_view, &linear_sampler, &shadow_view_0, &shadow_sampler, &vol_zero_view);
+        let ao_blur_v_bg = make_ao_bg(device, &ao_bgl, &ao_buf, &depth_view, &ao_b_view, &linear_sampler, &shadow_view_0, &shadow_sampler, &vol_a_view);
+        let vol_blur_h_bg = make_ao_bg(device, &ao_bgl, &ao_buf, &depth_view, &ao_white_view, &linear_sampler, &shadow_view_0, &shadow_sampler, &vol_a_view);
+        let vol_blur_v_bg = make_ao_bg(device, &ao_bgl, &ao_buf, &depth_view, &ao_white_view, &linear_sampler, &shadow_view_0, &shadow_sampler, &vol_b_view);
+        let planar_blur_h_bgs = make_planar_blur_bgs(device, &probe_ds_bgl, &planar_mip_views, &linear_sampler);
+        let planar_blur_v_bgs = make_planar_blur_v_bgs(device, &probe_ds_bgl, &planar_tmp_mip_views, &linear_sampler);
+        let planar_global_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("esr_planar_global_u"),
+            size: std::mem::size_of::<GlobalUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let planar_global_bg = make_probe_global_bg(device, &probe_global_bgl, &planar_global_buf, &shadow_view_0, &shadow_sampler, &irrad_vol_view, &env_sampler);
 
         let post_bright_bg = make_post_bg(device, &post_bgl, &post_bright_buf, &hdr_view, &bloom_b_view, &linear_sampler, &ao_white_view);
         let post_blur_h_bg = make_post_bg(device, &post_bgl, &post_blur_h_buf, &bloom_a_view, &hdr_view, &linear_sampler, &ao_white_view);
         let post_blur_v_bg = make_post_bg(device, &post_bgl, &post_blur_v_buf, &bloom_b_view, &hdr_view, &linear_sampler, &ao_white_view);
-        let post_comp_bg = make_post_bg(device, &post_bgl, &post_comp_buf, &hdr_view, &bloom_a_view, &linear_sampler, &ao_b_view);
+        let post_comp_bg = make_post_bg(device, &post_bgl, &post_comp_buf, &hdr_view, &bloom_a_view, &linear_sampler, &ao_a_view);
         let post_fxaa_bg = make_post_bg(device, &post_bgl, &post_comp_buf, &aa_view, &bloom_a_view, &linear_sampler, &ao_white_view);
 
         let instance_cap = INITIAL_INSTANCE_CAP;
@@ -1286,6 +1655,7 @@ impl Renderer {
             env_sampler,
             env_probe_hash: 0,
             env_probe_valid: false,
+            env_probe_gpu_dirty: true,
             env_probe_last_frame: 0,
             env_box_min: [0.0; 4],
             env_box_max: [0.0; 4],
@@ -1339,6 +1709,37 @@ impl Renderer {
             ao_buf,
             ao_bg,
             ao_blur_bg,
+            ao_blur_v_bg,
+            vol_a_tex,
+            vol_a_view,
+            vol_b_tex,
+            vol_b_view,
+            _vol_zero_tex: vol_zero_tex,
+            vol_zero_view,
+            vol_blur_h_bg,
+            vol_blur_v_bg,
+            probe_global_bgl,
+            probe_ds_bgl,
+            probe_pf_bgl,
+            probe_color_pipeline,
+            probe_planar_pipeline,
+            probe_sky_pipeline,
+            probe_ds_pipeline,
+            probe_box_ds_pipeline,
+            probe_pf_pipeline,
+            planar_blur_h_pipeline,
+            planar_blur_v_pipeline,
+            planar_tex,
+            planar_view,
+            planar_mip_views,
+            planar_tmp_tex,
+            planar_tmp_mip_views,
+            planar_depth_tex,
+            planar_depth_view,
+            planar_blur_h_bgs,
+            planar_blur_v_bgs,
+            planar_global_buf,
+            planar_global_bg,
             shadow_pipeline_0,
             shadow_pipeline_1,
             depth_prepass_pipeline,
@@ -1348,6 +1749,10 @@ impl Renderer {
             particle_pipeline,
             ao_pipeline,
             ao_blur_pipeline,
+            ao_blur_v_pipeline,
+            vol_raw_pipeline,
+            vol_blur_h_pipeline,
+            vol_blur_v_pipeline,
             bright_pipeline,
             blur_pipeline,
             composite_pipeline,
@@ -1383,6 +1788,8 @@ impl Renderer {
             scratch_main_batches: Vec::with_capacity(16),
             scratch_c0_batches: Vec::with_capacity(16),
             scratch_c1_batches: Vec::with_capacity(16),
+            scratch_planar: Vec::with_capacity(128),
+            scratch_planar_batches: Vec::with_capacity(16),
             scratch_pl_candidates: Vec::with_capacity(32),
             scratch_particles: Vec::with_capacity(256),
             scratch_hud: Vec::with_capacity(256),
@@ -1402,6 +1809,7 @@ impl Renderer {
         self.hdr_view = hv;
         let (bw, bh) = self.profile.bloom_size(rw, rh);
         let (aw, ah) = self.profile.ao_size(rw, rh);
+        let (vw, vh) = self.profile.vol_size(rw, rh);
         let (at, av) = create_hdr_tex(device, "esr_bloom_a", self.hdr_format, bw, bh);
         self.bloom_a_tex = at;
         self.bloom_a_view = av;
@@ -1418,13 +1826,37 @@ impl Renderer {
         let (ab0t, ab0v) = create_ao_tex(device, "esr_ao_b", aw, ah);
         self.ao_b_tex = ab0t;
         self.ao_b_view = ab0v;
-        self.ao_bg = make_ao_bg(device, &self.ao_bgl, &self.ao_buf, &self.depth_view, &self.ao_white_view, &self.linear_sampler, &self.shadow_view_0, &self.shadow_sampler);
-        self.ao_blur_bg = make_ao_bg(device, &self.ao_bgl, &self.ao_buf, &self.depth_view, &self.ao_a_view, &self.linear_sampler, &self.shadow_view_0, &self.shadow_sampler);
+        let (va_t, va_v) = create_vol_tex(device, "esr_vol_a", vw, vh);
+        self.vol_a_tex = va_t;
+        self.vol_a_view = va_v;
+        let (vb_t, vb_v) = create_vol_tex(device, "esr_vol_b", vw, vh);
+        self.vol_b_tex = vb_t;
+        self.vol_b_view = vb_v;
+        self.ao_bg = make_ao_bg(device, &self.ao_bgl, &self.ao_buf, &self.depth_view, &self.ao_white_view, &self.linear_sampler, &self.shadow_view_0, &self.shadow_sampler, &self.vol_zero_view);
+        self.ao_blur_bg = make_ao_bg(device, &self.ao_bgl, &self.ao_buf, &self.depth_view, &self.ao_a_view, &self.linear_sampler, &self.shadow_view_0, &self.shadow_sampler, &self.vol_zero_view);
+        self.ao_blur_v_bg = make_ao_bg(device, &self.ao_bgl, &self.ao_buf, &self.depth_view, &self.ao_b_view, &self.linear_sampler, &self.shadow_view_0, &self.shadow_sampler, &self.vol_a_view);
+        self.vol_blur_h_bg = make_ao_bg(device, &self.ao_bgl, &self.ao_buf, &self.depth_view, &self.ao_white_view, &self.linear_sampler, &self.shadow_view_0, &self.shadow_sampler, &self.vol_a_view);
+        self.vol_blur_v_bg = make_ao_bg(device, &self.ao_bgl, &self.ao_buf, &self.depth_view, &self.ao_white_view, &self.linear_sampler, &self.shadow_view_0, &self.shadow_sampler, &self.vol_b_view);
+
+        let (pw, ph) = planar_size(rw, rh);
+        let (pt, pv, pmv) = create_planar_tex(device, "esr_planar", self.hdr_format, pw, ph);
+        let (ptt, _ptv, ptmv) = create_planar_tex(device, "esr_planar_tmp", self.hdr_format, pw, ph);
+        let (pdt, pdv) = create_depth_tex(device, pw, ph);
+        self.planar_tex = pt;
+        self.planar_view = pv;
+        self.planar_mip_views = pmv;
+        self.planar_tmp_tex = ptt;
+        self.planar_tmp_mip_views = ptmv;
+        self.planar_depth_tex = pdt;
+        self.planar_depth_view = pdv;
+        self.planar_blur_h_bgs = make_planar_blur_bgs(device, &self.probe_ds_bgl, &self.planar_mip_views, &self.linear_sampler);
+        self.planar_blur_v_bgs = make_planar_blur_v_bgs(device, &self.probe_ds_bgl, &self.planar_tmp_mip_views, &self.linear_sampler);
+        self.global_bg = make_global_bg(device, &self.global_bgl, &self.global_buf, &self.shadow_view_0, &self.shadow_view_1, &self.shadow_sampler, &self.env_cube_view, &self.brdf_lut_view, &self.env_sampler, &self.irrad_vol_view, &self.planar_view);
 
         self.post_bright_bg = make_post_bg(device, &self.post_bgl, &self.post_bright_buf, &self.hdr_view, &self.bloom_b_view, &self.linear_sampler, &self.ao_white_view);
         self.post_blur_h_bg = make_post_bg(device, &self.post_bgl, &self.post_blur_h_buf, &self.bloom_a_view, &self.hdr_view, &self.linear_sampler, &self.ao_white_view);
         self.post_blur_v_bg = make_post_bg(device, &self.post_bgl, &self.post_blur_v_buf, &self.bloom_b_view, &self.hdr_view, &self.linear_sampler, &self.ao_white_view);
-        self.post_comp_bg = make_post_bg(device, &self.post_bgl, &self.post_comp_buf, &self.hdr_view, &self.bloom_a_view, &self.linear_sampler, &self.ao_b_view);
+        self.post_comp_bg = make_post_bg(device, &self.post_bgl, &self.post_comp_buf, &self.hdr_view, &self.bloom_a_view, &self.linear_sampler, &self.ao_a_view);
         self.post_fxaa_bg = make_post_bg(device, &self.post_bgl, &self.post_comp_buf, &self.aa_view, &self.bloom_a_view, &self.linear_sampler, &self.ao_white_view);
     }
 
@@ -1472,15 +1904,20 @@ impl Renderer {
             self.last_far_valid = false;
         }
         if env_changed {
-            let (et, ev) = create_env_cube_tex(device, self.env_cube_size, new_profile.env_mip_count());
+            let (et, ev) = create_env_cube_tex(device, self.hdr_format, self.env_cube_size, new_profile.env_mip_count());
             self.env_cube_tex = et;
             self.env_cube_view = ev;
             self.env_probe_valid = false;
+            self.env_probe_gpu_dirty = true;
         }
         if shadow_changed || env_changed {
-            self.global_bg = make_global_bg(device, &self.global_bgl, &self.global_buf, &self.shadow_view_0, &self.shadow_view_1, &self.shadow_sampler, &self.env_cube_view, &self.brdf_lut_view, &self.env_sampler, &self.irrad_vol_view);
-            self.ao_bg = make_ao_bg(device, &self.ao_bgl, &self.ao_buf, &self.depth_view, &self.ao_white_view, &self.linear_sampler, &self.shadow_view_0, &self.shadow_sampler);
-            self.ao_blur_bg = make_ao_bg(device, &self.ao_bgl, &self.ao_buf, &self.depth_view, &self.ao_a_view, &self.linear_sampler, &self.shadow_view_0, &self.shadow_sampler);
+            self.global_bg = make_global_bg(device, &self.global_bgl, &self.global_buf, &self.shadow_view_0, &self.shadow_view_1, &self.shadow_sampler, &self.env_cube_view, &self.brdf_lut_view, &self.env_sampler, &self.irrad_vol_view, &self.planar_view);
+            self.planar_global_bg = make_probe_global_bg(device, &self.probe_global_bgl, &self.planar_global_buf, &self.shadow_view_0, &self.shadow_sampler, &self.irrad_vol_view, &self.env_sampler);
+            self.ao_bg = make_ao_bg(device, &self.ao_bgl, &self.ao_buf, &self.depth_view, &self.ao_white_view, &self.linear_sampler, &self.shadow_view_0, &self.shadow_sampler, &self.vol_zero_view);
+            self.ao_blur_bg = make_ao_bg(device, &self.ao_bgl, &self.ao_buf, &self.depth_view, &self.ao_a_view, &self.linear_sampler, &self.shadow_view_0, &self.shadow_sampler, &self.vol_zero_view);
+            self.ao_blur_v_bg = make_ao_bg(device, &self.ao_bgl, &self.ao_buf, &self.depth_view, &self.ao_b_view, &self.linear_sampler, &self.shadow_view_0, &self.shadow_sampler, &self.vol_a_view);
+            self.vol_blur_h_bg = make_ao_bg(device, &self.ao_bgl, &self.ao_buf, &self.depth_view, &self.ao_white_view, &self.linear_sampler, &self.shadow_view_0, &self.shadow_sampler, &self.vol_a_view);
+            self.vol_blur_v_bg = make_ao_bg(device, &self.ao_bgl, &self.ao_buf, &self.depth_view, &self.ao_white_view, &self.linear_sampler, &self.shadow_view_0, &self.shadow_sampler, &self.vol_b_view);
         }
         if self.profile.ao_size(self.internal_w, self.internal_h) != old_ao
             || self.profile.bloom_size(self.internal_w, self.internal_h) != old_bloom
@@ -1496,6 +1933,7 @@ impl Renderer {
         self.last_far_valid = false;
         self.far_shadow_age = 0;
         self.env_probe_valid = false;
+        self.env_probe_gpu_dirty = true;
     }
 
     fn ensure_instance_buf(&mut self, device: &wgpu::Device, needed: usize) {
@@ -1649,6 +2087,207 @@ impl Renderer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn capture_env_cube_gpu(
+        &self,
+        device: &wgpu::Device,
+        enc: &mut wgpu::CommandEncoder,
+        base_global: &GlobalUniform,
+        probe_origin: Vec3,
+        probe_batches: &[DrawBatch],
+        probe_inst_buf: &wgpu::Buffer,
+        inst_stride: u64,
+    ) {
+        let size = self.env_cube_size;
+        let ssaa = (size * 2).min(1024);
+        let mip_count = self.env_max_mip + 1;
+
+        let face_color_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("esr_probe_ssaa_color"),
+            size: wgpu::Extent3d { width: ssaa, height: ssaa, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.hdr_format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let face_color_view = face_color_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let (_face_depth_tex, face_depth_view) = create_depth_tex(device, ssaa, ssaa);
+
+        let ds_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("esr_probe_ds_bg"),
+            layout: &self.probe_ds_bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&face_color_view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.linear_sampler) },
+            ],
+        });
+
+        let face_dirs: [(Vec3, Vec3); 6] = [
+            (Vec3::X, Vec3::Y),
+            (Vec3::NEG_X, Vec3::Y),
+            (Vec3::Y, Vec3::NEG_Z),
+            (Vec3::NEG_Y, Vec3::Z),
+            (Vec3::Z, Vec3::Y),
+            (Vec3::NEG_Z, Vec3::Y),
+        ];
+        let proj = Mat4::perspective_rh(std::f32::consts::FRAC_PI_2, 1.0, 0.15, 180.0);
+
+        let (scratch_cube_tex, scratch_cube_view) = create_env_cube_tex(device, self.hdr_format, size, mip_count);
+        for (face, (dir, up)) in face_dirs.iter().enumerate() {
+            let view = Mat4::look_at_rh(probe_origin, probe_origin + *dir, *up);
+            let vp = proj * view;
+            let mut fg = *base_global;
+            fg.view_proj = vp.to_cols_array_2d();
+            fg.inv_view_proj = vp.inverse().to_cols_array_2d();
+            fg.camera_pos = [probe_origin.x, probe_origin.y, probe_origin.z, 1.0];
+
+            let fbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("esr_probe_face_u"),
+                contents: bytemuck::bytes_of(&fg),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+            let fbg = make_probe_global_bg(device, &self.probe_global_bgl, &fbuf, &self.shadow_view_0, &self.shadow_sampler, &self.irrad_vol_view, &self.env_sampler);
+
+            {
+                let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("esr_probe_capture_face"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &face_color_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &face_depth_view,
+                        depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Discard }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+                rp.set_pipeline(&self.probe_color_pipeline);
+                rp.set_bind_group(0, &fbg, &[]);
+                rp.set_bind_group(1, &self.default_mat_bg, &[]);
+                let mut bound_gltf_slot: Option<u32> = None;
+                for batch in probe_batches {
+                    if let Some((mesh, mat_bg)) = self.resolve_mesh_and_bg(batch.mesh_id) {
+                        let want_slot = if batch.mesh_id >= FIRST_GLTF_MESH_ID {
+                            Some((batch.mesh_id - FIRST_GLTF_MESH_ID) / 3)
+                        } else {
+                            None
+                        };
+                        if want_slot != bound_gltf_slot {
+                            rp.set_bind_group(1, mat_bg, &[]);
+                            bound_gltf_slot = want_slot;
+                        }
+                        let off = (batch.start as u64) * inst_stride;
+                        let len = (batch.count as u64) * inst_stride;
+                        rp.set_vertex_buffer(0, mesh.vb.slice(..));
+                        rp.set_vertex_buffer(1, probe_inst_buf.slice(off..off + len));
+                        rp.set_index_buffer(mesh.ib.slice(..), wgpu::IndexFormat::Uint32);
+                        rp.draw_indexed(0..mesh.index_count, 0, 0..batch.count);
+                    }
+                }
+                rp.set_pipeline(&self.probe_sky_pipeline);
+                rp.set_bind_group(0, &fbg, &[]);
+                rp.draw(0..3, 0..1);
+            }
+
+            let dst_view = self.env_cube_tex.create_view(&wgpu::TextureViewDescriptor {
+                label: Some("esr_env_mip0_face"),
+                dimension: Some(wgpu::TextureViewDimension::D2),
+                base_mip_level: 0,
+                mip_level_count: Some(1),
+                base_array_layer: face as u32,
+                array_layer_count: Some(1),
+                ..Default::default()
+            });
+            run_post_pass(enc, "esr_probe_ssaa_ds", &dst_view, &self.probe_ds_pipeline, &ds_bg);
+
+            // Seed temporary scratch cubemap mip 0 with identical U-flipped face for box mip chain
+            let scratch_dst0 = scratch_cube_tex.create_view(&wgpu::TextureViewDescriptor {
+                label: Some("esr_scratch_mip0_face"),
+                dimension: Some(wgpu::TextureViewDimension::D2),
+                base_mip_level: 0,
+                mip_level_count: Some(1),
+                base_array_layer: face as u32,
+                array_layer_count: Some(1),
+                ..Default::default()
+            });
+            run_post_pass(enc, "esr_probe_scratch_ds", &scratch_dst0, &self.probe_ds_pipeline, &ds_bg);
+        }
+
+        // Build clean box-filtered mip chain on scratch_cube (eliminates aliasing before GGX importance sampling!)
+        for mip in 1..mip_count {
+            for face in 0u32..6u32 {
+                let src_view = scratch_cube_tex.create_view(&wgpu::TextureViewDescriptor {
+                    label: Some("esr_scratch_src"),
+                    dimension: Some(wgpu::TextureViewDimension::D2),
+                    base_mip_level: mip - 1,
+                    mip_level_count: Some(1),
+                    base_array_layer: face,
+                    array_layer_count: Some(1),
+                    ..Default::default()
+                });
+                let dst_view = scratch_cube_tex.create_view(&wgpu::TextureViewDescriptor {
+                    label: Some("esr_scratch_dst"),
+                    dimension: Some(wgpu::TextureViewDimension::D2),
+                    base_mip_level: mip,
+                    mip_level_count: Some(1),
+                    base_array_layer: face,
+                    array_layer_count: Some(1),
+                    ..Default::default()
+                });
+                let box_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("esr_probe_box_bg"),
+                    layout: &self.probe_ds_bgl,
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&src_view) },
+                        wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.linear_sampler) },
+                    ],
+                });
+                run_post_pass(enc, "esr_probe_box_mip", &dst_view, &self.probe_box_ds_pipeline, &box_bg);
+            }
+        }
+
+        // Colbert & Krivanek (2007) solid-angle mip-filtered GGX prefilter (zero skylight streaking!)
+        let max_mip_f = self.env_max_mip.max(1) as f32;
+        for mip in 1..mip_count {
+            let roughness = (mip as f32 / max_mip_f).clamp(0.02, 1.0);
+            let samples = if mip <= 2 { 32.0 } else if mip <= 5 { 48.0 } else { 64.0 };
+            for face in 0u32..6u32 {
+                let pfu = PrefilterUniform {
+                    face_roughness: [face as f32, roughness, samples, size as f32],
+                };
+                let pf_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("esr_probe_pf_u"),
+                    contents: bytemuck::bytes_of(&pfu),
+                    usage: wgpu::BufferUsages::UNIFORM,
+                });
+                let pf_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("esr_probe_pf_bg"),
+                    layout: &self.probe_pf_bgl,
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: pf_buf.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&scratch_cube_view) },
+                        wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.env_sampler) },
+                    ],
+                });
+                let dst_view = self.env_cube_tex.create_view(&wgpu::TextureViewDescriptor {
+                    label: Some("esr_env_pf_face"),
+                    dimension: Some(wgpu::TextureViewDimension::D2),
+                    base_mip_level: mip,
+                    mip_level_count: Some(1),
+                    base_array_layer: face,
+                    array_layer_count: Some(1),
+                    ..Default::default()
+                });
+                run_post_pass(enc, "esr_probe_prefilter", &dst_view, &self.probe_pf_pipeline, &pf_bg);
+            }
+        }
+    }
+
     pub fn render_to_view(
         &mut self,
         device: &wgpu::Device,
@@ -1673,10 +2312,9 @@ impl Renderer {
 
         // Bake scene reflection probe & room bounds BEFORE CSM so even Frame 1 locks Cascade 0 to the room!
         let probe_hash = ibl::compute_probe_hash(world);
-        let probe_cooldown_ok = !self.env_probe_valid || frame.saturating_sub(self.env_probe_last_frame) >= 90;
+        let probe_cooldown_ok = !self.env_probe_valid || frame.saturating_sub(self.env_probe_last_frame) >= 24;
         if probe_cooldown_ok && (!self.env_probe_valid || probe_hash != self.env_probe_hash) {
-            let probe = ibl::bake_scene_env_probe_sized(world, self.env_cube_size);
-            upload_env_cube(queue, &self.env_cube_tex, self.env_cube_size, &probe);
+            let probe = ibl::bake_scene_gi_and_bounds(world);
             upload_irrad_vol(queue, &self.irrad_vol_tex, &probe);
             self.env_box_min = probe.box_min;
             self.env_box_max = probe.box_max;
@@ -1686,6 +2324,7 @@ impl Renderer {
             self.env_sh = probe.sh;
             self.env_probe_hash = probe_hash;
             self.env_probe_valid = true;
+            self.env_probe_gpu_dirty = true;
             self.env_probe_last_frame = frame;
         }
 
@@ -1783,15 +2422,16 @@ impl Renderer {
         let mut irrad_max_u = self.irrad_max;
         irrad_max_u[3] = self.env_max_mip as f32;
 
+        let planar_active = self.env_probe_pos[3] > 0.5 && cam_pos.y > 0.05 && !matches!(self.quality, QualityPreset::Low);
         let g = GlobalUniform {
             view_proj: view_proj.to_cols_array_2d(),
             inv_view_proj: inv_view_proj.to_cols_array_2d(),
             light_view_proj_0: csm.near.to_cols_array_2d(),
             light_view_proj_1: self.last_far_vp.to_cols_array_2d(),
             shadow_params: [csm.near_depth_span, csm.far_depth_span, csm.near_extent, csm.far_extent],
-            camera_pos: [cam_pos.x, cam_pos.y, cam_pos.z, 1.0],
-            camera_right: [right.x, right.y, right.z, 0.0],
-            camera_up: [up.x, up.y, up.z, 0.0],
+            camera_pos: [cam_pos.x, cam_pos.y, cam_pos.z, if planar_active { 2.0 } else { 1.0 }],
+            camera_right: [right.x, right.y, right.z, 1.0 / (self.internal_w as f32)],
+            camera_up: [up.x, up.y, up.z, 1.0 / (self.internal_h as f32)],
             light_dir: [to_light.x, to_light.y, to_light.z, if self.quality.pcf_enabled() { 1.0 } else { 0.0 }],
             light_color: [lc[0], lc[1], lc[2], world.light.intensity],
             ambient_sky: [asky[0], asky[1], asky[2], world.light.ambient_intensity],
@@ -1824,6 +2464,15 @@ impl Renderer {
         self.scratch_main.clear();
         self.scratch_c0.clear();
         self.scratch_c1.clear();
+        self.scratch_planar.clear();
+        let mirror_cam = Vec3::new(cam_pos.x, -cam_pos.y, cam_pos.z);
+        let mirror_tgt = Vec3::new(cam_target.x, -cam_target.y, cam_target.z);
+        let mirror_dir = (mirror_tgt - mirror_cam).normalize_or(Vec3::NEG_Z);
+        let mirror_up = if mirror_dir.y.abs() > 0.995 { Vec3::Z } else { Vec3::Y };
+        let mirror_vp = proj * Mat4::look_at_rh(mirror_cam, mirror_tgt, mirror_up);
+        let planar_frustum = extract_frustum_planes(mirror_vp);
+        let capture_probe_now = self.env_probe_gpu_dirty;
+        let mut probe_tagged: Vec<(u32, ObjectInstance)> = if capture_probe_now { Vec::with_capacity(128) } else { Vec::new() };
         let mut culled = 0usize;
         // Exact light-space orthographic frustum planes for BOTH cascades (zero visual loss!)
         let c0_frustum = extract_frustum_planes(csm.near);
@@ -1859,13 +2508,15 @@ impl Renderer {
                     _ => false,
                 };
                 let skip_shadow = shape_skip_shadow || !mat_casts_shadow;
+                let skip_planar = shape_skip_shadow && tf.position.y <= 0.15;
                 let in_camera = bound_r >= 25.0 || sphere_in_frustum(&frustum, tf.position, bound_r);
+                let in_planar = planar_active && !skip_planar && (bound_r >= 25.0 || sphere_in_frustum(&planar_frustum, tf.position, bound_r));
                 let in_c0 = !skip_shadow && sphere_in_frustum(&c0_frustum, tf.position, bound_r);
                 let in_c1 = update_c1 && !skip_shadow && sphere_in_frustum(&c1_frustum, tf.position, bound_r);
 
                 if !in_camera {
                     culled += 1;
-                    if !in_c0 && !in_c1 {
+                    if !in_c0 && !in_c1 && !in_planar && !capture_probe_now {
                         continue;
                     }
                 }
@@ -1935,6 +2586,12 @@ impl Renderer {
                     }
                 };
 
+                if capture_probe_now {
+                    probe_tagged.push((main_mesh_id, inst));
+                }
+                if in_planar {
+                    self.scratch_planar.push((main_mesh_id, inst));
+                }
                 if in_camera {
                     self.scratch_main.push((main_mesh_id, inst));
                 }
@@ -1963,6 +2620,7 @@ impl Renderer {
         pack_instanced_batches(&mut self.scratch_main, &mut self.scratch_upload, &mut self.scratch_main_batches);
         pack_instanced_batches(&mut self.scratch_c0, &mut self.scratch_upload, &mut self.scratch_c0_batches);
         pack_instanced_batches(&mut self.scratch_c1, &mut self.scratch_upload, &mut self.scratch_c1_batches);
+        pack_instanced_batches(&mut self.scratch_planar, &mut self.scratch_upload, &mut self.scratch_planar_batches);
 
         let total_instances = self.scratch_upload.len();
         self.ensure_instance_buf(device, total_instances);
@@ -1991,6 +2649,7 @@ impl Renderer {
         // 1. 2-Cascade CSM Shadows: room-locked static Cascade 0 caching + temporal Cascade 1 skipping!
         let near_focus = csm.near_focus;
         let update_c0 = !self.last_near_valid
+            || capture_probe_now
             || near_focus.distance(self.last_near_focus) > 0.35
             || to_light.dot(self.last_near_light_dir) < 0.9999
             || c0_hash != self.last_near_hash
@@ -2051,6 +2710,90 @@ impl Renderer {
                     draw_calls += 1;
                 }
             }
+        }
+
+        if capture_probe_now {
+            let mut probe_upload = Vec::with_capacity(probe_tagged.len());
+            let mut probe_batches = Vec::with_capacity(16);
+            pack_instanced_batches(&mut probe_tagged, &mut probe_upload, &mut probe_batches);
+            let probe_inst_buf = if !probe_upload.is_empty() {
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("esr_probe_inst"),
+                    contents: bytemuck::cast_slice(&probe_upload),
+                    usage: wgpu::BufferUsages::VERTEX,
+                })
+            } else {
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("esr_probe_inst_empty"),
+                    size: inst_stride,
+                    usage: wgpu::BufferUsages::VERTEX,
+                    mapped_at_creation: false,
+                })
+            };
+            let probe_origin = if self.env_probe_pos[3] > 0.5 {
+                Vec3::new(self.env_probe_pos[0], self.env_probe_pos[1], self.env_probe_pos[2])
+            } else {
+                Vec3::new(cam_pos.x, cam_pos.y.max(1.2), cam_pos.z)
+            };
+            self.capture_env_cube_gpu(device, &mut enc, &g, probe_origin, &probe_batches, &probe_inst_buf, inst_stride);
+            self.env_probe_gpu_dirty = false;
+        }
+
+        // 1.2 Half-Res Planar Floor Reflection + 3-mip Gaussian Roughness Chain (crisp, zero-streak tile reflections!)
+        if planar_active && !self.scratch_planar_batches.is_empty() {
+            let mut pg = g;
+            pg.view_proj = mirror_vp.to_cols_array_2d();
+            pg.inv_view_proj = mirror_vp.inverse().to_cols_array_2d();
+            pg.camera_pos = [mirror_cam.x, mirror_cam.y, mirror_cam.z, -1.0];
+            queue.write_buffer(&self.planar_global_buf, 0, bytemuck::bytes_of(&pg));
+            {
+                let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("esr_planar_reflect"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &self.planar_mip_views[0],
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &self.planar_depth_view,
+                        depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Discard }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+                rp.set_pipeline(&self.probe_planar_pipeline);
+                rp.set_bind_group(0, &self.planar_global_bg, &[]);
+                rp.set_bind_group(1, &self.default_mat_bg, &[]);
+                let mut bound_gltf_slot: Option<u32> = None;
+                for batch in &self.scratch_planar_batches {
+                    if let Some((mesh, mat_bg)) = self.resolve_mesh_and_bg(batch.mesh_id) {
+                        let want_slot = if batch.mesh_id >= FIRST_GLTF_MESH_ID {
+                            Some((batch.mesh_id - FIRST_GLTF_MESH_ID) / 3)
+                        } else {
+                            None
+                        };
+                        if want_slot != bound_gltf_slot {
+                            rp.set_bind_group(1, mat_bg, &[]);
+                            bound_gltf_slot = want_slot;
+                        }
+                        let off = (batch.start as u64) * inst_stride;
+                        let len = (batch.count as u64) * inst_stride;
+                        rp.set_vertex_buffer(0, mesh.vb.slice(..));
+                        rp.set_vertex_buffer(1, self.instance_buf.slice(off..off + len));
+                        rp.set_index_buffer(mesh.ib.slice(..), wgpu::IndexFormat::Uint32);
+                        rp.draw_indexed(0..mesh.index_count, 0, 0..batch.count);
+                    }
+                }
+                rp.set_pipeline(&self.probe_sky_pipeline);
+                rp.set_bind_group(0, &self.planar_global_bg, &[]);
+                rp.draw(0..3, 0..1);
+            }
+            for k in 0..3 {
+                run_post_pass(&mut enc, "esr_planar_blur_h", &self.planar_tmp_mip_views[k + 1], &self.planar_blur_h_pipeline, &self.planar_blur_h_bgs[k]);
+                run_post_pass(&mut enc, "esr_planar_blur_v", &self.planar_mip_views[k + 1], &self.planar_blur_v_pipeline, &self.planar_blur_v_bgs[k]);
+            }
+            draw_calls += 7;
         }
 
         // 1.5 Early-Z Depth Pre-Pass: zeroes occluded PBR fragment shading across native 4K!
@@ -2150,16 +2893,21 @@ impl Renderer {
         let rh_f = self.internal_h as f32;
         let (bw_u, bh_u) = self.profile.bloom_size(self.internal_w, self.internal_h);
         let (aw_u, ah_u) = self.profile.ao_size(self.internal_w, self.internal_h);
+        let (vw_u, vh_u) = self.profile.vol_size(self.internal_w, self.internal_h);
         let bw = bw_u as f32;
         let bh = bh_u as f32;
         let aw = aw_u as f32;
         let ah = ah_u as f32;
+        let vw = vw_u as f32;
+        let vh = vh_u as f32;
         let ao_enabled = !matches!(self.quality, QualityPreset::Low);
         let enclosed_room = self.env_probe_pos[3] > 0.5;
-        let vol_comp_strength = if ao_enabled && enclosed_room && self.profile.vol_steps > 0 {
+        let run_vol = ao_enabled && enclosed_room && self.profile.vol_steps > 0;
+        let sun_norm = (world.light.intensity.max(0.0) / 13.5).clamp(0.0, 4.0);
+        let vol_comp_strength = if run_vol && sun_norm > 0.001 {
             match self.quality {
-                QualityPreset::High => 0.065 * world.light.intensity.max(0.6).min(3.2) * 0.45,
-                QualityPreset::Medium => 0.045 * world.light.intensity.max(0.6).min(3.2) * 0.45,
+                QualityPreset::High => 0.44 * sun_norm,
+                QualityPreset::Medium => 0.30 * sun_norm,
                 QualityPreset::Low => 0.0,
             }
         } else {
@@ -2167,9 +2915,14 @@ impl Renderer {
         };
         if ao_enabled {
             let (ao_strength, contact_len, vol_str) = match self.quality {
-                QualityPreset::High => (0.95, 0.26, if enclosed_room && self.profile.vol_steps > 0 { 0.36 } else { 0.0 }),
-                QualityPreset::Medium => (0.78, 0.18, if enclosed_room && self.profile.vol_steps > 0 { 0.24 } else { 0.0 }),
+                QualityPreset::High => (0.98, 0.28, if run_vol { 1.0 } else { 0.0 }),
+                QualityPreset::Medium => (0.82, 0.20, if run_vol { 0.72 } else { 0.0 }),
                 QualityPreset::Low => (0.0, 0.0, 0.0),
+            };
+            let room_steps = if run_vol {
+                self.profile.vol_steps.clamp(8, 20) as f32
+            } else {
+                0.0
             };
             let ao_u = AoUniform {
                 inv_view_proj: inv_view_proj.to_cols_array_2d(),
@@ -2178,12 +2931,21 @@ impl Renderer {
                 camera_pos: [cam_pos.x, cam_pos.y, cam_pos.z, rw_f],
                 light_dir: [to_light.x, to_light.y, to_light.z, rh_f],
                 ao_params: [ao_strength, contact_len, 1.0 / aw, 1.0 / ah],
-                vol_params: [vol_str, 0.016, self.profile.vol_steps as f32, 1.0 / c0_res_f],
+                vol_params: [vol_str, 1.0 / vw, room_steps, 1.0 / vh],
+                room_min: [self.env_box_min[0], self.env_box_min[1], self.env_box_min[2], 0.0],
+                room_max: [self.env_box_max[0], self.env_box_max[1], self.env_box_max[2], if enclosed_room { 1.0 } else { 0.0 }],
             };
             queue.write_buffer(&self.ao_buf, 0, bytemuck::bytes_of(&ao_u));
+            if run_vol {
+                run_post_pass(&mut enc, "esr_vol_raw", &self.vol_a_view, &self.vol_raw_pipeline, &self.ao_bg);
+                run_post_pass(&mut enc, "esr_vol_blur_h", &self.vol_b_view, &self.vol_blur_h_pipeline, &self.vol_blur_h_bg);
+                run_post_pass(&mut enc, "esr_vol_blur_v", &self.vol_a_view, &self.vol_blur_v_pipeline, &self.vol_blur_v_bg);
+                draw_calls += 3;
+            }
             run_post_pass(&mut enc, "esr_ao_raw", &self.ao_a_view, &self.ao_pipeline, &self.ao_bg);
-            run_post_pass(&mut enc, "esr_ao_blur", &self.ao_b_view, &self.ao_blur_pipeline, &self.ao_blur_bg);
-            draw_calls += 2;
+            run_post_pass(&mut enc, "esr_ao_blur_h", &self.ao_b_view, &self.ao_blur_pipeline, &self.ao_blur_bg);
+            run_post_pass(&mut enc, "esr_ao_blur_v", &self.ao_a_view, &self.ao_blur_v_pipeline, &self.ao_blur_v_bg);
+            draw_calls += 3;
         }
 
         // 3. Fast Half-Res Bloom Pass (Medium / High)
@@ -2377,8 +3139,8 @@ fn make_shadow_pipeline(
             stencil: wgpu::StencilState::default(),
             bias: wgpu::DepthBiasState {
                 constant: 1,
-                slope_scale: 1.45,
-                clamp: 0.0005,
+                slope_scale: 1.0,
+                clamp: 0.00035,
             },
         }),
         multisample: wgpu::MultisampleState::default(),
@@ -2585,6 +3347,7 @@ fn make_global_bg(
     brdf_lut_view: &wgpu::TextureView,
     env_sampler: &wgpu::Sampler,
     irrad_vol_view: &wgpu::TextureView,
+    planar_view: &wgpu::TextureView,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("esr_global_bg"),
@@ -2598,7 +3361,133 @@ fn make_global_bg(
             wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(brdf_lut_view) },
             wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(env_sampler) },
             wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(irrad_vol_view) },
+            wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(planar_view) },
         ],
+    })
+}
+
+fn planar_size(rw: u32, rh: u32) -> (u32, u32) {
+    let div = if rw > 1920 || rh > 1080 { 3 } else { 2 };
+    ((rw / div).max(16), (rh / div).max(16))
+}
+
+fn create_planar_tex(
+    device: &wgpu::Device,
+    label: &str,
+    format: wgpu::TextureFormat,
+    w: u32,
+    h: u32,
+) -> (wgpu::Texture, wgpu::TextureView, [wgpu::TextureView; 4]) {
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d { width: w.max(8), height: h.max(8), depth_or_array_layers: 1 },
+        mip_level_count: 4,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let full = tex.create_view(&wgpu::TextureViewDescriptor::default());
+    let mips = std::array::from_fn(|m| {
+        tex.create_view(&wgpu::TextureViewDescriptor {
+            base_mip_level: m as u32,
+            mip_level_count: Some(1),
+            ..Default::default()
+        })
+    });
+    (tex, full, mips)
+}
+
+fn make_planar_blur_bgs(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    src_mips: &[wgpu::TextureView; 4],
+    sampler: &wgpu::Sampler,
+) -> [wgpu::BindGroup; 3] {
+    std::array::from_fn(|k| {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("esr_planar_blur_h_bg"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&src_mips[k]) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) },
+            ],
+        })
+    })
+}
+
+fn make_planar_blur_v_bgs(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    tmp_mips: &[wgpu::TextureView; 4],
+    sampler: &wgpu::Sampler,
+) -> [wgpu::BindGroup; 3] {
+    std::array::from_fn(|k| {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("esr_planar_blur_v_bg"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&tmp_mips[k + 1]) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) },
+            ],
+        })
+    })
+}
+
+fn make_probe_global_bg(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    buf: &wgpu::Buffer,
+    shadow_view_0: &wgpu::TextureView,
+    shadow_sampler: &wgpu::Sampler,
+    irrad_vol_view: &wgpu::TextureView,
+    env_sampler: &wgpu::Sampler,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("esr_probe_global_bg"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: buf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(shadow_view_0) },
+            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(shadow_sampler) },
+            wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(irrad_vol_view) },
+            wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(env_sampler) },
+        ],
+    })
+}
+
+fn make_probe_quad_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
+    entry: &str,
+    hdr_format: wgpu::TextureFormat,
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(entry),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_quad"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &[],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some(entry),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: hdr_format,
+                blend: Some(wgpu::BlendState::REPLACE),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        multiview: None,
+        cache: None,
     })
 }
 
@@ -2646,15 +3535,15 @@ fn upload_irrad_vol(queue: &wgpu::Queue, tex: &wgpu::Texture, probe: &ibl::EnvPr
     );
 }
 
-fn create_env_cube_tex(device: &wgpu::Device, size: u32, mip_count: u32) -> (wgpu::Texture, wgpu::TextureView) {
+fn create_env_cube_tex(device: &wgpu::Device, format: wgpu::TextureFormat, size: u32, mip_count: u32) -> (wgpu::Texture, wgpu::TextureView) {
     let tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("esr_env_cube"),
         size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 6 },
         mip_level_count: mip_count,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba16Float,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        format,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
     let view = tex.create_view(&wgpu::TextureViewDescriptor {
@@ -2664,6 +3553,7 @@ fn create_env_cube_tex(device: &wgpu::Device, size: u32, mip_count: u32) -> (wgp
     (tex, view)
 }
 
+#[allow(dead_code)]
 fn upload_env_cube(queue: &wgpu::Queue, tex: &wgpu::Texture, base_size: u32, probe: &ibl::EnvProbeData) {
     for (mip, data) in probe.mips.iter().enumerate() {
         let ms = (base_size >> mip).max(1);
@@ -2766,6 +3656,52 @@ fn create_ao_white_tex(device: &wgpu::Device, queue: &wgpu::Queue) -> (wgpu::Tex
     create_ao_solid_tex(device, queue, "esr_ao_white", [255, 255, 255, 255])
 }
 
+fn create_vol_tex(device: &wgpu::Device, label: &str, width: u32, height: u32) -> (wgpu::Texture, wgpu::TextureView) {
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d { width: width.max(1), height: height.max(1), depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rg16Float,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+    (tex, view)
+}
+
+fn create_vol_zero_tex(device: &wgpu::Device, queue: &wgpu::Queue) -> (wgpu::Texture, wgpu::TextureView) {
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("esr_vol_zero"),
+        size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rg16Float,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let zeros = [0u8; 4];
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &zeros,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(4),
+            rows_per_image: Some(1),
+        },
+        wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+    );
+    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+    (tex, view)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn make_ao_bg(
     device: &wgpu::Device,
@@ -2776,6 +3712,7 @@ fn make_ao_bg(
     sampler: &wgpu::Sampler,
     shadow_view_0: &wgpu::TextureView,
     shadow_sampler: &wgpu::Sampler,
+    vol_view: &wgpu::TextureView,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("esr_ao_bg"),
@@ -2787,6 +3724,7 @@ fn make_ao_bg(
             wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(sampler) },
             wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(shadow_view_0) },
             wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::Sampler(shadow_sampler) },
+            wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(vol_view) },
         ],
     })
 }

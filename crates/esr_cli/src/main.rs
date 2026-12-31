@@ -1,3 +1,4 @@
+mod editor;
 mod rpc;
 mod window;
 
@@ -24,6 +25,18 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Launch EngineSpeedR Studio — live Unreal-style native desktop editor + real-time AI agent bridge
+    Editor {
+        scene: PathBuf,
+        #[arg(long)]
+        quality: Option<String>,
+        #[arg(long, default_value_t = 1.0)]
+        scale: f32,
+        #[arg(long, default_value_t = 7878)]
+        port: u16,
+        #[arg(long, default_value_t = 0)]
+        target_fps: u32,
+    },
     /// Launch live 3D window (WASD+Space+E gameplay, F5/R reload, 1/2/3 quality, M mute)
     Run {
         scene: PathBuf,
@@ -137,7 +150,22 @@ fn parse_vec3(s: &str) -> Result<[f32; 3]> {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
-        Command::Run { scene, quality, scale, target_fps } => {
+        Command::Editor {
+            scene,
+            quality,
+            scale,
+            port,
+            target_fps,
+        } => {
+            let q = quality.as_deref().map(QualityPreset::parse).transpose()?;
+            editor::run_editor(scene, q, scale, port, target_fps)?;
+        }
+        Command::Run {
+            scene,
+            quality,
+            scale,
+            target_fps,
+        } => {
             let q = quality.as_deref().map(QualityPreset::parse).transpose()?;
             window::run_window(scene, q, scale, target_fps)?;
         }
@@ -153,7 +181,11 @@ fn main() -> Result<()> {
             let mut world = EngineWorld::load_scene(&scene)?;
             if ticks > 0 {
                 let mut phys = PhysicsWorld::from_engine_world(&mut world);
-                let sp = world.metadata.script.as_deref().map(|s| ScriptRuntime::resolve_script_path(&scene, s));
+                let sp = world
+                    .metadata
+                    .script
+                    .as_deref()
+                    .map(|s| ScriptRuntime::resolve_script_path(&scene, s));
                 let mut sc = ScriptRuntime::new(sp)?;
                 for _ in 0..ticks {
                     sc.run_tick(&mut world, &mut phys);
@@ -167,7 +199,11 @@ fn main() -> Result<()> {
         Command::Step { scene, ticks, save } => {
             let mut world = EngineWorld::load_scene(&scene)?;
             let mut phys = PhysicsWorld::from_engine_world(&mut world);
-            let sp = world.metadata.script.as_deref().map(|s| ScriptRuntime::resolve_script_path(&scene, s));
+            let sp = world
+                .metadata
+                .script
+                .as_deref()
+                .map(|s| ScriptRuntime::resolve_script_path(&scene, s));
             let mut sc = ScriptRuntime::new(sp)?;
             let before = world.state_hash();
             let start = std::time::Instant::now();
@@ -197,7 +233,14 @@ fn main() -> Result<()> {
                 }))?
             );
         }
-        Command::Playtest { scene, inputs, screenshot, width, height, quality } => {
+        Command::Playtest {
+            scene,
+            inputs,
+            screenshot,
+            width,
+            height,
+            quality,
+        } => {
             let text = std::fs::read_to_string(&inputs)?;
             let plan: PlaytestScript = serde_json::from_str(&text)?;
             let mut events_by_tick: HashMap<u64, Vec<&esr_core::PlaytestStep>> = HashMap::new();
@@ -212,15 +255,23 @@ fn main() -> Result<()> {
             };
             world.environment.quality = q;
             let mut phys = PhysicsWorld::from_engine_world(&mut world);
-            let sp = world.metadata.script.as_deref().map(|s| ScriptRuntime::resolve_script_path(&scene, s));
+            let sp = world
+                .metadata
+                .script
+                .as_deref()
+                .map(|s| ScriptRuntime::resolve_script_path(&scene, s));
             let mut sc = ScriptRuntime::new(sp)?;
 
             let start = std::time::Instant::now();
             for t in 0..plan.total_ticks {
                 if let Some(evs) = events_by_tick.get(&t) {
                     for ev in evs {
-                        for k in &ev.hold_keys { world.input.set_key(k, true); }
-                        for k in &ev.release_keys { world.input.set_key(k, false); }
+                        for k in &ev.hold_keys {
+                            world.input.set_key(k, true);
+                        }
+                        for k in &ev.release_keys {
+                            world.input.set_key(k, false);
+                        }
                     }
                 }
                 sc.run_tick(&mut world, &mut phys);
@@ -252,24 +303,50 @@ fn main() -> Result<()> {
                 }))?
             );
         }
-        Command::Raycast { scene, origin, dir, max_dist, ticks } => {
+        Command::Raycast {
+            scene,
+            origin,
+            dir,
+            max_dist,
+            ticks,
+        } => {
             let mut world = EngineWorld::load_scene(&scene)?;
             let mut phys = PhysicsWorld::from_engine_world(&mut world);
-            if ticks > 0 { phys.step_n(&mut world, ticks); }
+            if ticks > 0 {
+                phys.step_n(&mut world, ticks);
+            }
             let hit = phys.raycast(&world, parse_vec3(&origin)?, parse_vec3(&dir)?, max_dist);
             println!("{}", serde_json::to_string_pretty(&json!({ "hit": hit }))?);
         }
-        Command::Screenshot { scene, output, width, height, ticks, quality, scale, cam_pos, cam_target } => {
+        Command::Screenshot {
+            scene,
+            output,
+            width,
+            height,
+            ticks,
+            quality,
+            scale,
+            cam_pos,
+            cam_target,
+        } => {
             let mut world = EngineWorld::load_scene(&scene)?;
             let q = match quality.as_deref() {
                 Some(s) => QualityPreset::parse(s)?,
                 None => world.environment.quality,
             };
             world.environment.quality = q;
-            if let Some(p) = cam_pos { world.camera.position = parse_vec3(&p)?; }
-            if let Some(t) = cam_target { world.camera.target = parse_vec3(&t)?; }
+            if let Some(p) = cam_pos {
+                world.camera.position = parse_vec3(&p)?;
+            }
+            if let Some(t) = cam_target {
+                world.camera.target = parse_vec3(&t)?;
+            }
             let mut phys = PhysicsWorld::from_engine_world(&mut world);
-            let sp = world.metadata.script.as_deref().map(|s| ScriptRuntime::resolve_script_path(&scene, s));
+            let sp = world
+                .metadata
+                .script
+                .as_deref()
+                .map(|s| ScriptRuntime::resolve_script_path(&scene, s));
             let mut sc = ScriptRuntime::new(sp)?;
             for _ in 0..ticks {
                 sc.run_tick(&mut world, &mut phys);
@@ -298,7 +375,18 @@ fn main() -> Result<()> {
                 }))?
             );
         }
-        Command::Bench { scene, width, height, warmup, frames, ticks, quality, scale, chaos, no_lod } => {
+        Command::Bench {
+            scene,
+            width,
+            height,
+            warmup,
+            frames,
+            ticks,
+            quality,
+            scale,
+            chaos,
+            no_lod,
+        } => {
             let mut world = EngineWorld::load_scene(&scene)?;
             let q = match quality.as_deref() {
                 Some(s) => QualityPreset::parse(s)?,
@@ -306,7 +394,11 @@ fn main() -> Result<()> {
             };
             world.environment.quality = q;
             let mut phys = PhysicsWorld::from_engine_world(&mut world);
-            let sp = world.metadata.script.as_deref().map(|s| ScriptRuntime::resolve_script_path(&scene, s));
+            let sp = world
+                .metadata
+                .script
+                .as_deref()
+                .map(|s| ScriptRuntime::resolve_script_path(&scene, s));
             let mut sc = ScriptRuntime::new(sp)?;
             for _ in 0..ticks {
                 sc.run_tick(&mut world, &mut phys);
@@ -322,7 +414,6 @@ fn main() -> Result<()> {
             ctx.renderer.set_render_scale(&ctx.device, scale);
             ctx.renderer.lod_enabled = !no_lod;
             let report = ctx.benchmark_with_step(&mut world, warmup, frames, chaos, |w, f_idx| {
-                // Fast orbiting/swooping camera forces frustum, Early-Z & CSM cascade churn every frame
                 let t = (f_idx as f32) * 0.095;
                 let orbit_r = base_radius * (0.78 + 0.25 * (t * 0.65).sin());
                 w.camera.position = [
@@ -335,14 +426,13 @@ fn main() -> Result<()> {
                     base_cam_tgt.y + (t * 0.5).cos() * 1.2,
                     base_cam_tgt.z + (t * 0.8).cos() * 4.5,
                 ];
-                // Periodic explosive particle burst + upward impulse keeps physics chaotic
                 if f_idx % 12 == 0 {
                     let bx = (t * 1.7).sin() * 10.0;
                     let bz = (t * 1.3).cos() * 10.0;
-                    w.particles.burst([bx, 1.5, bz], 48, [1.0, 0.55, 0.15], 10.0, 0.30, 1.4, 0.4);
+                    w.particles
+                        .burst([bx, 1.5, bz], 48, [1.0, 0.55, 0.15], 10.0, 0.30, 1.4, 0.4);
                 }
                 w.particles.step(1.0 / 60.0);
-                // Rotate sun slightly so shadows move continuously
                 let sun_a = 0.45 + (t * 0.18).sin() * 0.22;
                 w.light.direction = [-sun_a.cos() * 0.65, -0.72, -sun_a.sin() * 0.65];
                 sc.run_tick(w, &mut phys);

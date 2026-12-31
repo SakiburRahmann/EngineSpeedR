@@ -105,7 +105,7 @@ fn agx_default_contrast_approx(x: vec3<f32>) -> vec3<f32> {
          - 0.00232;
 }
 
-// Balanced cinematic AgX look: protects shadow detail in interiors while keeping rich daylight contrast
+// Cinematic AgX Punchy look: richer daylight-vs-shadow dynamic range without crushing interiors
 fn agx_tonemap(color_in: vec3<f32>) -> vec3<f32> {
     let agx_mat = mat3x3<f32>(
         vec3<f32>(0.842479062253094,  0.0423282422610123, 0.0423756549057051),
@@ -128,13 +128,30 @@ fn agx_tonemap(color_in: vec3<f32>) -> vec3<f32> {
 
     let lw = vec3<f32>(0.2126, 0.7152, 0.0722);
     let agx_luma = dot(c, lw);
-    // Crisp cinematic contrast matching real daylight vs calm interior shadow bounce
-    c = pow(max(c, vec3<f32>(0.0)), vec3<f32>(1.13));
-    c = mix(vec3<f32>(agx_luma), c, 1.18);
+    c = pow(max(c, vec3<f32>(0.0)), vec3<f32>(1.07));
+    c = mix(vec3<f32>(agx_luma), c, 1.10);
 
     c = agx_mat_inv * c;
     c = pow(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.2));
     return c;
+}
+
+fn warm_vol_tint() -> vec3<f32> {
+    let warm_gold = vec3<f32>(1.0, 0.84, 0.58) * max(max(post.vol_color.x, post.vol_color.y), post.vol_color.z);
+    return mix(post.vol_color.xyz, warm_gold, 0.28);
+}
+
+// Jiménez et al. (2016) colored multi-bounce GTAO approximation (~4 ALU ops, zero textures).
+// Keeps recessed corners on painted/wood/tile surfaces warmly saturated instead of turning muddy gray!
+fn gtao_multibounce(ao_in: f32, hdr_col: vec3<f32>) -> vec3<f32> {
+    let ao = clamp(ao_in, 0.0, 1.0);
+    let lum = max(dot(hdr_col, vec3<f32>(0.2126, 0.7152, 0.0722)), 1e-4);
+    let alb = clamp(hdr_col / (lum + 0.18), vec3<f32>(0.04), vec3<f32>(0.92));
+    let a = 2.0404 * alb - 0.3324;
+    let b = -4.7951 * alb + 0.6417;
+    let c = 2.7552 * alb + 0.6903;
+    let mb = max(vec3<f32>(ao), ((ao * a + b) * ao + c) * ao);
+    return clamp(mb, vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
 fn combine_and_tonemap(uv: vec2<f32>) -> vec3<f32> {
@@ -145,60 +162,78 @@ fn combine_and_tonemap(uv: vec2<f32>) -> vec3<f32> {
         let contact_val = ao_sample.g;
         let vol_shaft = ao_sample.a;
         let lum = dot(hdr, vec3<f32>(0.2126, 0.7152, 0.0722));
-        // GTAO deepens indirect shadow crevices while protecting blazing direct sunlight
         let protect = smoothstep(0.55, 2.2, lum) * 0.90;
-        let ao_mult = mix(1.0, ao_val, 1.0 - protect);
-        let cs_mult = mix(1.0, contact_val, 0.72);
+        let ao_mb = gtao_multibounce(ao_val, hdr);
+        let ao_mult = mix(vec3<f32>(1.0), ao_mb, 1.0 - protect);
+        let cs_mult = mix(1.0, contact_val, 0.52);
         hdr = hdr * (ao_mult * cs_mult);
-        // Add crisp forward-Mie volumetric sun shafts (subtle golden light beams only toward sun!)
         if (post.vol_color.w > 0.001) {
-            hdr += post.vol_color.xyz * (vol_shaft * post.vol_color.w);
+            hdr += warm_vol_tint() * (vol_shaft * post.vol_color.w);
         }
     }
     let bloom = textureSample(bloom_tex, lin_samp, uv).rgb;
     var col = hdr + bloom * (post.params.y * 0.42);
     let p = uv * 2.0 - 1.0;
-    let vig = 1.0 - dot(p, p) * 0.055;
+    let vig = 1.0 - dot(p, p) * 0.060;
     col = col * clamp(vig, 0.82, 1.0);
     return agx_tonemap(col * post.params.x * 1.12);
 }
 
-// FUSED Single-Pass 4K Composite: AO + Contact Shadows + Volumetric God Rays + Bloom + AgX +
-// Lightweight Subpixel Edge AA + RCAS Sharpening directly into the swapchain!
-// Eliminates the 33 MB `aa_tex` write + 33 MB read at native 4K (3840x2160)!
+fn hdr_luma(c: vec3<f32>) -> f32 {
+    let l = max(dot(c, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.0);
+    return l / (1.0 + l);
+}
+
 @fragment
 fn fs_composite_aa(in: FsOut) -> @location(0) vec4<f32> {
     let inv = post.texel.xy;
     let uv = in.uv;
     let exp_s = post.params.x * 1.12;
+    let lw = vec3<f32>(0.2126, 0.7152, 0.0722);
     var c_hdr = textureSampleLevel(hdr_tex, lin_samp, uv, 0.0).rgb;
     let n_hdr = textureSampleLevel(hdr_tex, lin_samp, uv + vec2<f32>( 0.0, -inv.y), 0.0).rgb;
     let s_hdr = textureSampleLevel(hdr_tex, lin_samp, uv + vec2<f32>( 0.0,  inv.y), 0.0).rgb;
     let w_hdr = textureSampleLevel(hdr_tex, lin_samp, uv + vec2<f32>(-inv.x,  0.0), 0.0).rgb;
     let e_hdr = textureSampleLevel(hdr_tex, lin_samp, uv + vec2<f32>( inv.x,  0.0), 0.0).rgb;
 
-    // Fast HDR luminance edge-aware AA (catches silhouette & mullion stair-steps in 1 pass!)
-    let lw = vec3<f32>(0.2126, 0.7152, 0.0722);
-    let lm = dot(c_hdr, lw) / (1.0 + dot(c_hdr, lw));
-    let ln = dot(n_hdr, lw) / (1.0 + dot(n_hdr, lw));
-    let ls = dot(s_hdr, lw) / (1.0 + dot(s_hdr, lw));
-    let lww = dot(w_hdr, lw) / (1.0 + dot(w_hdr, lw));
-    let le = dot(e_hdr, lw) / (1.0 + dot(e_hdr, lw));
+    let lm = hdr_luma(c_hdr);
+    let ln = hdr_luma(n_hdr);
+    let ls = hdr_luma(s_hdr);
+    let lww = hdr_luma(w_hdr);
+    let le = hdr_luma(e_hdr);
     let lmax = max(lm, max(max(ln, ls), max(lww, le)));
     let lmin = min(lm, min(min(ln, ls), min(lww, le)));
     let contrast = lmax - lmin;
-    if (contrast > max(0.032, lmax * 0.12)) {
-        let dir_h = abs(lww + le - 2.0 * lm);
-        let dir_v = abs(ln + ls - 2.0 * lm);
-        let blend_col = select((w_hdr + e_hdr) * 0.5, (n_hdr + s_hdr) * 0.5, dir_v >= dir_h);
-        let aa_w = clamp((contrast - 0.032) * 2.2, 0.0, 0.42);
-        c_hdr = mix(c_hdr, blend_col, aa_w);
-    } else if (post.texel.z > 0.01) {
-        // Subtle RCAS micro-sharpening in smooth low-contrast regions (crisp native 4K tiles & plaster!)
+    if (contrast > max(0.020, lmax * 0.075)) {
+        let lnw = hdr_luma(textureSampleLevel(hdr_tex, lin_samp, uv + vec2<f32>(-inv.x, -inv.y), 0.0).rgb);
+        let lne = hdr_luma(textureSampleLevel(hdr_tex, lin_samp, uv + vec2<f32>( inv.x, -inv.y), 0.0).rgb);
+        let lsw = hdr_luma(textureSampleLevel(hdr_tex, lin_samp, uv + vec2<f32>(-inv.x,  inv.y), 0.0).rgb);
+        let lse = hdr_luma(textureSampleLevel(hdr_tex, lin_samp, uv + vec2<f32>( inv.x,  inv.y), 0.0).rgb);
+        let edge_h = abs(-2.0 * lww + lnw + lsw) + abs(-2.0 * lm + ln + ls) * 2.0 + abs(-2.0 * le + lne + lse);
+        let edge_v = abs(-2.0 * ln + lnw + lne) + abs(-2.0 * lm + lww + le) * 2.0 + abs(-2.0 * ls + lsw + lse);
+        let is_horiz = edge_h >= edge_v;
+
+        let l1 = select(lww, ln, is_horiz);
+        let l2 = select(le, ls, is_horiz);
+        let g1 = abs(l1 - lm);
+        let g2 = abs(l2 - lm);
+        let step_dir = select(select(1.0, -1.0, g1 >= g2), select(1.0, -1.0, g1 >= g2), is_horiz);
+        let perp = select(vec2<f32>(inv.x, 0.0), vec2<f32>(0.0, inv.y), is_horiz) * step_dir;
+        let tang = select(vec2<f32>(0.0, inv.y), vec2<f32>(inv.x, 0.0), is_horiz);
+
+        let avg_l = (2.0 * (ln + ls + lww + le) + (lnw + lne + lsw + lse)) * (1.0 / 12.0);
+        let sub = clamp(abs(avg_l - lm) / max(contrast, 1e-4), 0.0, 1.0);
+        let sub_s = (-2.0 * sub + 3.0) * sub * sub;
+        let aa_off = max(sub_s * sub_s * 0.65, 0.35);
+        let aa1 = textureSampleLevel(hdr_tex, lin_samp, uv + perp * aa_off, 0.0).rgb;
+        let t1 = textureSampleLevel(hdr_tex, lin_samp, uv + perp * 0.5 + tang * 1.25, 0.0).rgb;
+        let t2 = textureSampleLevel(hdr_tex, lin_samp, uv + perp * 0.5 - tang * 1.25, 0.0).rgb;
+        c_hdr = mix(c_hdr, aa1 * 0.55 + (t1 + t2) * 0.225, clamp(contrast * 2.4, 0.25, 0.85));
+    } else if (post.texel.z > 0.01 && contrast > 0.004) {
         let avg = (n_hdr + s_hdr + w_hdr + e_hdr) * 0.25;
         let detail = c_hdr - avg;
-        let mx = max(max(c_hdr, avg), vec3<f32>(0.01));
-        c_hdr = max(c_hdr + detail * (0.28 * post.texel.z) * clamp(1.0 / (1.0 + mx), vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(0.0));
+        let mx = max(max(c_hdr, avg), vec3<f32>(0.02));
+        c_hdr = max(c_hdr + detail * (0.18 * post.texel.z) * clamp(1.0 / (1.0 + mx), vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(0.0));
     }
 
     if (post.texel.w > 0.5) {
@@ -207,22 +242,25 @@ fn fs_composite_aa(in: FsOut) -> @location(0) vec4<f32> {
         let contact_val = ao_sample.g;
         let vol_shaft = ao_sample.a;
         let lum = dot(c_hdr, lw);
-        let protect = smoothstep(0.55, 2.2, lum) * 0.90;
-        let ao_mult = mix(1.0, ao_val, 1.0 - protect);
-        let cs_mult = mix(1.0, contact_val, 0.72);
+        let protect = smoothstep(0.55, 2.2, lum) * 0.88;
+        let ao_mb = gtao_multibounce(ao_val, c_hdr);
+        let ao_mult = mix(vec3<f32>(1.0), ao_mb, 1.0 - protect);
+        let cs_mult = mix(1.0, contact_val, 0.52);
         c_hdr = c_hdr * (ao_mult * cs_mult);
         if (post.vol_color.w > 0.001) {
-            c_hdr += post.vol_color.xyz * (vol_shaft * post.vol_color.w);
+            c_hdr += warm_vol_tint() * (vol_shaft * post.vol_color.w);
         }
     }
     let bloom = textureSampleLevel(bloom_tex, lin_samp, uv, 0.0).rgb;
     var col = c_hdr + bloom * (post.params.y * 0.42);
     let p = uv * 2.0 - 1.0;
-    let vig = 1.0 - dot(p, p) * 0.055;
+    let vig = 1.0 - dot(p, p) * 0.060;
     col = col * clamp(vig, 0.82, 1.0);
     let mapped = agx_tonemap(col * exp_s);
-    let dither = (dither_hash(in.clip_pos.xy) - 0.5) * (1.0 / 255.0);
-    return vec4<f32>(clamp(mapped + dither, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+    // Dither in sRGB space BEFORE encoding back to linear (prevents shadow sand amplification!)
+    let dither = (dither_hash(in.clip_pos.xy) - 0.5) * (0.75 / 255.0);
+    let srgb_out = clamp(linear_to_srgb(mapped) + dither, vec3<f32>(0.0), vec3<f32>(1.0));
+    return vec4<f32>(srgb_to_linear(srgb_out), 1.0);
 }
 
 fn fast_luma_map(c: vec3<f32>, exposure: f32) -> vec3<f32> {
@@ -233,13 +271,11 @@ fn fast_luma_map(c: vec3<f32>, exposure: f32) -> vec3<f32> {
 @fragment
 fn fs_composite(in: FsOut) -> @location(0) vec4<f32> {
     let mapped = combine_and_tonemap(in.uv);
-    var out_col = mapped;
+    var srgb = linear_to_srgb(mapped);
     if (post.texel.z > 0.01) {
         let inv = post.texel.xy;
         let uv = in.uv;
         let exposure = post.params.x * 1.12;
-        var srgb = linear_to_srgb(mapped);
-        // Cheap fast local-contrast CAS (replaces 5x expensive AgX calls!)
         let c0 = fast_luma_map(textureSampleLevel(hdr_tex, lin_samp, uv, 0.0).rgb, exposure);
         let n = fast_luma_map(textureSampleLevel(hdr_tex, lin_samp, uv + vec2<f32>(0.0, -inv.y), 0.0).rgb, exposure);
         let s = fast_luma_map(textureSampleLevel(hdr_tex, lin_samp, uv + vec2<f32>(0.0,  inv.y), 0.0).rgb, exposure);
@@ -247,11 +283,11 @@ fn fs_composite(in: FsOut) -> @location(0) vec4<f32> {
         let e = fast_luma_map(textureSampleLevel(hdr_tex, lin_samp, uv + vec2<f32>( inv.x, 0.0), 0.0).rgb, exposure);
         let detail = c0 - (n + s + w + e) * 0.25;
         let amp = clamp(1.0 - length(detail) * 2.0, 0.0, 1.0);
-        srgb = clamp(srgb + detail * (0.48 * post.texel.z * amp), vec3<f32>(0.0), vec3<f32>(1.0));
-        out_col = srgb_to_linear(srgb);
+        srgb = clamp(srgb + detail * (0.36 * post.texel.z * amp), vec3<f32>(0.0), vec3<f32>(1.0));
     }
-    let dither = (dither_hash(in.clip_pos.xy) - 0.5) * (1.0 / 255.0);
-    return vec4<f32>(clamp(out_col + dither, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+    let dither = (dither_hash(in.clip_pos.xy) - 0.5) * (0.75 / 255.0);
+    let srgb_out = clamp(srgb + dither, vec3<f32>(0.0), vec3<f32>(1.0));
+    return vec4<f32>(srgb_to_linear(srgb_out), 1.0);
 }
 
 @fragment
